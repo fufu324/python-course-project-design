@@ -20,6 +20,7 @@ from .controller import (
 )
 from .exporter import export_png
 from .gestures import GestureObservation
+from .runtime import prepare_runtime_environment
 from .tools import ToolState
 from .tracker import CameraPacket, CameraWorker
 from .viewport import Viewport
@@ -843,6 +844,7 @@ class AirBoardApp:
 
 
 def run_app(camera_index: int = 0) -> None:
+    prepare_runtime_environment()
     root = tk.Tk()
     AirBoardApp(root, camera_index=camera_index)
     root.mainloop()

@@ -3,7 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 import queue
 import shutil
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -15,6 +14,7 @@ import numpy as np
 
 from .config import CONFIG, MODEL_PATH, MODEL_URL, AppConfig
 from .gestures import GestureAnalyzer, GestureObservation, extract_features
+from .runtime import ensure_ascii_runtime_dir, prepare_runtime_environment
 
 
 @dataclass(frozen=True)
@@ -39,11 +39,12 @@ def ensure_model(model_path: Path = MODEL_PATH) -> Path:
     return model_path
 
 
-def safe_model_path(model_path: Path) -> Path:
-    """MediaPipe native code cannot open a model under a Chinese Windows path."""
+def safe_model_path(model_path: Path, runtime_dir: Path | None = None) -> Path:
+    """Keep the native MediaPipe model path and working directory ASCII-only."""
     if str(model_path).isascii():
         return model_path
-    safe = Path(tempfile.gettempdir()) / "airboard_hand_landmarker.task"
+    safe_dir = runtime_dir if runtime_dir is not None else ensure_ascii_runtime_dir()
+    safe = safe_dir / model_path.name
     try:
         needs_copy = (
             not safe.exists() or safe.stat().st_size != model_path.stat().st_size
@@ -97,6 +98,7 @@ class CameraWorker(threading.Thread):
         capture = None
         detector = None
         try:
+            prepare_runtime_environment()
             capture = self._open_camera()
             if not capture.isOpened():
                 capture.release()

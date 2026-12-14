@@ -21,6 +21,14 @@ def main() -> int:
         print("摄像头编号不能小于 0。", file=sys.stderr)
         return 2
     try:
+        from airboard.runtime import prepare_runtime_environment
+
+        prepare_runtime_environment()
+    except Exception as error:
+        print("无法准备 MediaPipe 运行目录，请检查缓存目录写入权限。", file=sys.stderr)
+        print(f"详细信息：{error}", file=sys.stderr)
+        return 2
+    try:
         from airboard.ui import run_app
     except ImportError as error:
         print("缺少运行依赖，请先安装 requirements.txt 中的库。", file=sys.stderr)

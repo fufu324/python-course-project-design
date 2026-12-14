@@ -173,6 +173,7 @@ WAIT_RESET
 | `airboard/board_model.py` | 矢量笔画、整笔橡皮擦、撤销、重做、新建和脏状态 |
 | `airboard/exporter.py` | 固定逻辑尺寸渲染和 PNG 导出 |
 | `airboard/viewport.py` | 逻辑坐标与显示坐标的双向映射 |
+| `airboard/runtime.py` | 选择纯英文可写运行目录，规避 MediaPipe 原生库的中文路径限制 |
 | `airboard/tracker.py` | 摄像头线程、模型准备、MediaPipe 推理与数据包发布 |
 | `airboard/ui.py` | 桌面布局、事件消费、画布渲染、预览叠加和文件操作 |
 
@@ -192,6 +193,19 @@ WAIT_RESET
 ```
 
 后台线程只负责采集和推理，通过有界队列发布最新数据包；Tkinter 控件和模型只在界面线程更新，避免跨线程操作界面。
+
+### 5.4 Windows 中文路径兼容
+
+MediaPipe 0.10.35 的 Windows 原生库初始化时会检查进程工作目录。实测当前工作目录包含中文时，`libmediapipe.dll` 会在初始化阶段直接崩溃，普通 Python 异常捕获无法处理。
+
+程序因此在导入界面和启动摄像头线程之前执行 `prepare_runtime_environment()`：
+
+1. 按 `AIRBOARD_RUNTIME_DIR`、`%LOCALAPPDATA%\AirBoard\runtime`、`%TEMP%\AirBoard\runtime`、`%PUBLIC%\AirBoard\runtime` 的顺序筛选纯英文且可写目录。
+2. 当前工作目录包含非 ASCII 字符时，切换到选中的纯英文目录。
+3. 项目模型路径含中文时，将 `hand_landmarker.task` 复制到运行目录，再把纯英文模型路径交给 MediaPipe。
+4. 项目自身的源码、模型、配置和导出路径仍全部使用 `PROJECT_ROOT` 绝对路径，不受工作目录切换影响。
+
+如果系统缓存目录均不可写，可在环境中设置 `AIRBOARD_RUNTIME_DIR` 为任意可写的纯英文目录。
 
 ## 6. 关键参数
 
@@ -228,7 +242,7 @@ M1 自动测试可以通过并不等同于真实摄像头验收通过。不同�
 
 ### 8.1 自动测试
 
-当前 36 项 `unittest` 覆盖：
+当前 39 项 `unittest` 覆盖：
 
 - 手部关键点特征提取、手指迟滞、张开手掌、握拳排除和捏合确认/释放。
 - 手势状态机的张掌进度、提前捏合打断、落笔移动抬笔、轮盘高亮、确认、取消、丢手宽限、超时和复位。
@@ -237,6 +251,7 @@ M1 自动测试可以通过并不等同于真实摄像头验收通过。不同�
 - 固定坐标渲染、完整画布导出和中文路径 PNG 保存。
 - 视口缩放、居中和坐标往返转换。
 - 项目附带手部模型存在且可被加载逻辑直接定位。
+- 运行目录候选筛选、跳过非 ASCII 路径、模型缓存到英文目录和非 ASCII 工作目录切换。
 
 运行命令：
 
