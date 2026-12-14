@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import math
 from typing import Iterable
 
+from .config import CONFIG
 from .gestures import Vec2
 from .tools import ResolvedTool
 
@@ -34,7 +35,9 @@ class Stroke:
 class BoardModel:
     """Vector whiteboard with undo/redo, clear and whole-stroke erasing."""
 
-    def __init__(self, min_point_distance: float = 0.9) -> None:
+    def __init__(
+        self, min_point_distance: float = CONFIG.stroke_min_point_distance
+    ) -> None:
         self._strokes: list[Stroke] = []
         self._undo: list[list[Stroke]] = []
         self._redo: list[list[Stroke]] = []

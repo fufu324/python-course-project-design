@@ -15,6 +15,7 @@ def obs(
     open_palm=False,
     fist=False,
     aspect=2.0,
+    pinch=None,
 ):
     return GestureObservation(
         aspect=aspect,
@@ -26,6 +27,7 @@ def obs(
         is_pinching=pinching,
         is_open_palm=open_palm,
         is_fist=fist,
+        pinch_point=pinch,
     )
 
 
@@ -40,6 +42,45 @@ class GestureControllerTests(unittest.TestCase):
         events = self.controller.update(obs(open_palm=True), start + 0.60)
         self.assertEqual(events[0].kind, EventType.WHEEL_OPEN)
         self.assertEqual(self.controller.mode, GestureMode.WHEEL_OPEN)
+
+    def test_pinch_point_uses_midpoint_between_thumb_and_index(self):
+        events = self.controller.update(
+            obs(pinching=True, tip=(0.8, 0.5), pinch=(1.0, 0.6)),
+            1.0,
+        )
+        self.assertEqual(events[0].kind, EventType.STROKE_START)
+        self.assertEqual(events[0].point, (800.0, 600.0))
+
+    def test_controller_smooths_stationary_pointer_jitter(self):
+        self.controller.update(obs(pinching=True, tip=(0.5, 0.5)), 0.0)
+        points = []
+        for index in range(1, 31):
+            offset = 0.012 if index % 2 else -0.012
+            events = self.controller.update(
+                obs(pinching=True, tip=(0.5 + offset, 0.5)),
+                index / 30.0,
+            )
+            for event in events:
+                if event.kind == EventType.STROKE_MOVE and event.point is not None:
+                    points.append(event.point)
+        self.assertTrue(points)
+        xs = [point[0] for point in points]
+        self.assertLess(max(xs) - min(xs), 8.0)
+
+    def test_controller_survives_brief_tracking_loss_during_drawing(self):
+        self.controller.update(obs(pinching=True), 0.0)
+        self.assertEqual(self.controller.mode, GestureMode.DRAWING)
+        self.assertEqual(self.controller.update(None, 0.03), [])
+        events = self.controller.update(obs(), 0.06)
+        self.assertFalse(any(event.kind == EventType.STROKE_END for event in events))
+        self.assertEqual(self.controller.mode, GestureMode.DRAWING)
+        self.controller.update(obs(pinching=True), 0.09)
+        self.assertEqual(self.controller.mode, GestureMode.DRAWING)
+        events = self.controller.update(None, 0.30)
+        self.assertEqual(events, [])
+        events = self.controller.update(None, 0.49)
+        self.assertEqual(events[-1].kind, EventType.STROKE_END)
+        self.assertEqual(self.controller.mode, GestureMode.WAITING)
 
     def test_pinch_draws_and_release_ends_stroke(self):
         events = self.controller.update(obs(pinching=True, tip=(0.8, 0.5)), 1.0)

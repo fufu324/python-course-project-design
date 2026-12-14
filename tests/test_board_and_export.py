@@ -79,6 +79,14 @@ class BoardModelTests(unittest.TestCase):
         self.assertEqual(len(self.board._undo), before)
         self.assertEqual(len(self.board.strokes), 1)
 
+    def test_pointer_jitter_below_threshold_is_not_appended(self):
+        self.board.begin_stroke(self.tools.current_tool, (100, 100))
+        for offset in (0.5, -0.5, 1.0, -1.0, 1.5, -1.5):
+            self.board.move_stroke((100 + offset, 100 - offset / 2))
+        self.assertEqual(self.board.active_points, ((100, 100),))
+        self.board.end_stroke()
+        self.assertEqual(len(self.board.strokes), 1)
+
     def test_custom_colour_slot_follows_colour_wheel_value(self):
         self.tools.set_custom_color("#123456")
         self.tools.select(3)

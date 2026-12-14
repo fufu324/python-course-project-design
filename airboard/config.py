@@ -23,6 +23,7 @@ class AppConfig:
     pinch_down_ratio: float = 0.34
     pinch_up_ratio: float = 0.50
     pinch_confirm_frames: int = 2
+    pinch_release_confirm_frames: int = 4
     finger_extend_angle: float = 158.0
     finger_curl_angle: float = 132.0
 
@@ -32,7 +33,12 @@ class AppConfig:
     wheel_dead_zone_scale: float = 0.38
     wheel_confirm_scale: float = 1.05
 
-    pen_smoothing_alpha: float = 0.55
+    pen_min_cutoff: float = 1.0
+    pen_speed_coefficient: float = 0.015
+    pen_derivative_cutoff: float = 0.8
+    pen_min_output_step: float = 0.75
+    stroke_min_point_distance: float = 2.2
+    drawing_lost_grace_seconds: float = 0.18
 
 
 CONFIG = AppConfig()

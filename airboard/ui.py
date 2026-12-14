@@ -451,11 +451,18 @@ class AirBoardApp:
         if self.controller.mode in (GestureMode.PALM_HOLD, GestureMode.WHEEL_OPEN):
             return
         obs = packet.observation
-        nx, ny = obs.normalized_index_tip()
-        logical = (
-            max(0.0, min(1.0, nx)) * CONFIG.logical_width,
-            max(0.0, min(1.0, ny)) * CONFIG.logical_height,
-        )
+        if (
+            self.controller.mode == GestureMode.DRAWING
+            and self.controller.stroke_point is not None
+        ):
+            logical = self.controller.stroke_point
+        else:
+            pointer = obs.pointer()
+            nx, ny = pointer[0] / obs.aspect, pointer[1]
+            logical = (
+                max(0.0, min(1.0, nx)) * CONFIG.logical_width,
+                max(0.0, min(1.0, ny)) * CONFIG.logical_height,
+            )
         x, y = self.viewport.logical_to_screen(logical)
         current = self.tools.current_tool
         scale = self.viewport.scale
@@ -519,17 +526,23 @@ class AirBoardApp:
 
     def _new_board(self) -> None:
         self._apply_events(self.controller.reset())
-        if self.board.dirty and not messagebox.askyesno(
-            "新建白板", "当前白板有未保存的更改，确定要开始新白板吗？"
-        ):
-            return
+        if self.board.dirty:
+            choice = messagebox.askyesnocancel(
+                "新建白板",
+                "当前白板有未保存的更改，是否先保存？",
+                parent=self.root,
+            )
+            if choice is None:
+                return
+            if choice and not self._save_png():
+                return
         self.board.reset()
         self.board.mark_saved()
         self._redraw_board()
         self._refresh_controls()
         self._show_toast("已新建白板")
 
-    def _save_png(self) -> None:
+    def _save_png(self) -> bool:
         if self.board.drawing:
             self._apply_events(self.controller.reset())
         OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -543,15 +556,16 @@ class AirBoardApp:
             filetypes=[("PNG 图片", "*.png")],
         )
         if not path:
-            return
+            return False
         try:
             saved = export_png(self.board, Path(path))
         except Exception as error:
             messagebox.showerror("保存失败", f"无法保存图片：\n{error}", parent=self.root)
-            return
+            return False
         self.board.mark_saved()
         self._refresh_controls()
         self._show_toast(f"已保存到 {saved.name}")
+        return True
 
     # ------------------------------------------------------------------- camera
     def _on_preview_resize(self, _event: tk.Event) -> None:

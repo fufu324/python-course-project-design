@@ -6,6 +6,7 @@ import math
 
 from .config import CONFIG, AppConfig
 from .gestures import GestureObservation, Vec2
+from .smoothing import OneEuroFilter2D
 from .wheel import RadialWheel
 
 
@@ -46,10 +47,20 @@ class GestureController:
         self._hold_started_at: float | None = None
         self._last_seen_at: float | None = None
         self._smoothed_point: Vec2 | None = None
+        self._lost_started_at: float | None = None
+        self._point_filter = OneEuroFilter2D(
+            min_cutoff=config.pen_min_cutoff,
+            speed_coefficient=config.pen_speed_coefficient,
+            derivative_cutoff=config.pen_derivative_cutoff,
+        )
 
     @property
     def wheel_target(self) -> int | None:
         return self.wheel.target_index
+
+    @property
+    def stroke_point(self) -> Vec2 | None:
+        return self._smoothed_point
 
     def _logical_point(self, obs: GestureObservation, world: Vec2) -> Vec2:
         nx = world[0] / obs.aspect
@@ -62,12 +73,17 @@ class GestureController:
     def _begin_drawing(self, obs: GestureObservation, timestamp: float, events: list[GestureEvent]) -> None:
         self.mode = GestureMode.DRAWING
         self.palm_progress = 0.0
-        point = self._logical_point(obs, obs.index_tip)
+        target = self._logical_point(obs, obs.pointer())
+        self._point_filter.reset()
+        point = self._point_filter.filter(target, timestamp)
         self._smoothed_point = point
+        self._lost_started_at = None
         events.append(GestureEvent(EventType.STROKE_START, point=point))
 
     def _end_drawing(self, events: list[GestureEvent]) -> None:
         self._smoothed_point = None
+        self._lost_started_at = None
+        self._point_filter.reset()
         events.append(GestureEvent(EventType.STROKE_END))
 
     def _start_palm_hold(self, timestamp: float) -> None:
@@ -94,6 +110,8 @@ class GestureController:
         self.mode = GestureMode.WAITING
         self._clear_hold()
         self._last_seen_at = None
+        self._lost_started_at = None
+        self._point_filter.reset()
         return events
 
     def update(
@@ -111,27 +129,51 @@ class GestureController:
 
         if self.mode == GestureMode.DRAWING:
             if observation is None:
+                if self._lost_started_at is None:
+                    self._lost_started_at = timestamp
+                if (
+                    timestamp - self._lost_started_at
+                    <= self.config.drawing_lost_grace_seconds
+                ):
+                    return events
                 self._end_drawing(events)
                 self.mode = GestureMode.WAITING
                 return events
+
+            if self._lost_started_at is not None:
+                if observation.is_pinching:
+                    self._lost_started_at = None
+                elif (
+                    timestamp - self._lost_started_at
+                    <= self.config.drawing_lost_grace_seconds
+                ):
+                    return events
+                else:
+                    self._lost_started_at = None
+
             if observation.is_pinching:
-                target = self._logical_point(observation, observation.index_tip)
+                target = self._logical_point(observation, observation.pointer())
+                candidate = self._point_filter.filter(target, timestamp)
                 if self._smoothed_point is None:
-                    self._smoothed_point = target
-                else:
-                    alpha = self.config.pen_smoothing_alpha
-                    previous = self._smoothed_point
-                    self._smoothed_point = (
-                        previous[0] + alpha * (target[0] - previous[0]),
-                        previous[1] + alpha * (target[1] - previous[1]),
+                    self._smoothed_point = candidate
+                elif (
+                    math.hypot(
+                        candidate[0] - self._smoothed_point[0],
+                        candidate[1] - self._smoothed_point[1],
                     )
-                events.append(GestureEvent(EventType.STROKE_MOVE, point=self._smoothed_point))
+                    >= self.config.pen_min_output_step
+                ):
+                    self._smoothed_point = candidate
+                    events.append(
+                        GestureEvent(EventType.STROKE_MOVE, point=candidate)
+                    )
+                return events
+
+            self._end_drawing(events)
+            if observation.is_open_palm:
+                self._start_palm_hold(timestamp)
             else:
-                self._end_drawing(events)
-                if observation.is_open_palm:
-                    self._start_palm_hold(timestamp)
-                else:
-                    self.mode = GestureMode.WAITING
+                self.mode = GestureMode.WAITING
             return events
 
         if self.mode == GestureMode.PALM_HOLD:

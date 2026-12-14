@@ -39,6 +39,7 @@ class HandFeatures:
     hand_scale: float
     pinch_ratio: float
     finger_scores: tuple[float, float, float, float]
+    pinch_point: Vec2 | None = None
 
 
 @dataclass(frozen=True)
@@ -52,12 +53,18 @@ class GestureObservation:
     is_pinching: bool
     is_open_palm: bool
     is_fist: bool
+    pinch_point: Vec2 | None = None
 
     def normalized_palm_center(self) -> Vec2:
         return self.palm_center[0] / self.aspect, self.palm_center[1]
 
     def normalized_index_tip(self) -> Vec2:
         return self.index_tip[0] / self.aspect, self.index_tip[1]
+
+    def pointer(self) -> Vec2:
+        if self.is_pinching and self.pinch_point is not None:
+            return self.pinch_point
+        return self.index_tip
 
 
 def _subtract(a: Vec2, b: Vec2) -> Vec2:
@@ -96,6 +103,10 @@ def extract_features(landmarks: Sequence[object], aspect: float) -> HandFeatures
         sum(world[i][1] for i in PALM_IDS) / len(PALM_IDS),
     )
     pinch_ratio = _distance(world[THUMB_TIP], world[INDEX_TIP]) / scale
+    pinch_point = (
+        (world[THUMB_TIP][0] + world[INDEX_TIP][0]) / 2.0,
+        (world[THUMB_TIP][1] + world[INDEX_TIP][1]) / 2.0,
+    )
 
     scores: list[float] = []
     for mcp, pip, dip, tip in FINGER_JOINTS:
@@ -113,6 +124,7 @@ def extract_features(landmarks: Sequence[object], aspect: float) -> HandFeatures
         hand_scale=scale,
         pinch_ratio=pinch_ratio,
         finger_scores=tuple(scores),
+        pinch_point=pinch_point,
     )
 
 
@@ -161,9 +173,12 @@ class GestureAnalyzer:
                 self._pinch_down_count = 0
         else:
             self._pinch_down_count = 0
-            if is_fist or features.pinch_ratio >= self.config.pinch_up_ratio:
+            if features.pinch_ratio >= self.config.pinch_up_ratio:
                 self._pinch_up_count += 1
-                if self._pinch_up_count >= self.config.pinch_confirm_frames:
+                if (
+                    self._pinch_up_count
+                    >= self.config.pinch_release_confirm_frames
+                ):
                     self._pinching = False
                     self._pinch_up_count = 0
             else:
@@ -179,4 +194,9 @@ class GestureAnalyzer:
             is_pinching=self._pinching,
             is_open_palm=all(extended),
             is_fist=is_fist,
+            pinch_point=(
+                features.pinch_point
+                if features.pinch_point is not None
+                else features.index_tip
+            ),
         )

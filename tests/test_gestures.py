@@ -57,7 +57,20 @@ class GestureAnalyzerTests(unittest.TestCase):
         # Between the two thresholds the pinch is held, not toggled.
         self.assertTrue(analyzer.update(features((120, 175, 110, 100), ratio=0.42)).is_pinching)
         self.assertTrue(analyzer.update(features((120, 175, 110, 100), ratio=0.6)).is_pinching)
+        self.assertTrue(analyzer.update(features((120, 175, 110, 100), ratio=0.6)).is_pinching)
+        self.assertTrue(analyzer.update(features((120, 175, 110, 100), ratio=0.6)).is_pinching)
         self.assertFalse(analyzer.update(features((120, 175, 110, 100), ratio=0.6)).is_pinching)
+
+    def test_pinch_survives_curled_fingers_while_tips_stay_together(self):
+        analyzer = GestureAnalyzer()
+        pinched = features((120, 175, 110, 100), ratio=0.2)
+        analyzer.update(pinched)
+        self.assertTrue(analyzer.update(pinched).is_pinching)
+        curled = features((90, 90, 90, 90), ratio=0.2)
+        for _ in range(6):
+            observation = analyzer.update(curled)
+            self.assertTrue(observation.is_fist)
+            self.assertTrue(observation.is_pinching)
 
     def test_fist_never_triggers_pinch(self):
         analyzer = GestureAnalyzer()
@@ -89,7 +102,10 @@ class GestureAnalyzerTests(unittest.TestCase):
         self.assertIsNotNone(pinched_features)
         self.assertLess(pinched_features.pinch_ratio, 0.34)
         self.assertFalse(analyzer.update(pinched_features).is_pinching)
-        self.assertTrue(analyzer.update(pinched_features).is_pinching)
+        observation = analyzer.update(pinched_features)
+        self.assertTrue(observation.is_pinching)
+        self.assertEqual(observation.pointer(), observation.pinch_point)
+        self.assertNotEqual(observation.pinch_point, observation.index_tip)
 
 
 if __name__ == "__main__":
