@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import tkinter as tk
 import unittest
@@ -12,12 +13,23 @@ import numpy as np
 
 from studio.catalog import ACCESSORY_IDS, BACKGROUND_IDS
 from studio.m1_app import (
+    ACTION_BAR_HEIGHT,
     BACKGROUND_MODE_CYCLE,
     CARD_BG,
     CARD_DISABLED_BG,
     FLASH_ALPHAS,
     FLASH_STEP_MS,
+    HEADER_HEIGHT,
+    HELP_SCREEN_MARGIN,
+    HELP_WIDTH,
+    HELP_WINDOW_CHROME,
+    HINT_BAR_HEIGHT,
     PRIMARY_COLOR,
+    RAIL_GAP,
+    RAIL_WIDTH,
+    STATUS_STRIP_HEIGHT,
+    WINDOW_GEOMETRY,
+    WINDOW_MARGIN,
     WINDOW_MIN_SIZE,
     M1Application,
 )
@@ -337,13 +349,14 @@ class M1WorkflowTests(unittest.TestCase):
                     assert size is not None
                     available_width = max(
                         1,
-                        body_width - app._s(380) - app._s(24),
+                        body_width - app._s(RAIL_WIDTH) - app._s(RAIL_GAP),
                     )
                     vertical_extra = (
-                        app._s(48)
+                        app._s(STATUS_STRIP_HEIGHT)
                         + app._s(5)
-                        + app._s(64)
+                        + app._s(ACTION_BAR_HEIGHT)
                         + app._s(6)
+                        + app._s(HINT_BAR_HEIGHT)
                     )
                     available_height = max(1, body_height - vertical_extra)
                     self.assertLessEqual(size[0], available_width)
@@ -367,7 +380,10 @@ class M1WorkflowTests(unittest.TestCase):
                 with self.subTest(scale=scale):
                     app._set_ui_scale(scale)
                     app.root.update_idletasks()
-                    header = app.root.winfo_children()[0]
+                    header = app._header_inner
+                    self.assertIsNotNone(header)
+                    assert header is not None
+                    self.assertEqual(int(app._header.cget("height")), app._s(HEADER_HEIGHT))
                     visible_header_widgets = [
                         child
                         for child in header.winfo_children()
@@ -376,10 +392,10 @@ class M1WorkflowTests(unittest.TestCase):
                     required_width = sum(
                         child.winfo_reqwidth() for child in visible_header_widgets
                     )
-                    available_header_width = min_width - 2 * app._s(24)
+                    available_header_width = min_width - 2 * app._s(WINDOW_MARGIN)
                     self.assertLessEqual(required_width, available_header_width)
 
-                    body_width = min_width - 2 * app._s(24)
+                    body_width = min_width - 2 * app._s(WINDOW_MARGIN)
                     preview = app._fit_preview_to_window(
                         body_width=body_width,
                         body_height=500,
@@ -397,6 +413,264 @@ class M1WorkflowTests(unittest.TestCase):
                             str(app.zoom_in_button.cget("state")),
                             tk.DISABLED,
                         )
+
+    def test_workspace_is_centered_and_sidebar_matches_preview_column_height(self) -> None:
+        with self._create_app(idle=True) as app:
+            app.root.update_idletasks()
+            size = app._fit_preview_to_window(body_width=1500, body_height=900)
+            assert size is not None
+            expected_header_width = size[0] + app._s(RAIL_GAP) + app._s(RAIL_WIDTH)
+            max_rail_height = (
+                size[1]
+                + app._s(STATUS_STRIP_HEIGHT)
+                + app._s(5)
+                + app._s(ACTION_BAR_HEIGHT)
+                + app._s(6)
+                + app._s(HINT_BAR_HEIGHT)
+            )
+            expected_rail_height = max_rail_height
+            self.assertEqual(int(app._header_inner.cget("width")), expected_header_width)
+            self.assertEqual(int(app._settings_rail.cget("width")), app._s(RAIL_WIDTH))
+            self.assertEqual(int(app._settings_rail.cget("height")), expected_rail_height)
+            pack_info = app._workspace.pack_info()
+            self.assertEqual(pack_info["anchor"], "center")
+            self.assertTrue(bool(int(pack_info["expand"])))
+
+    def test_fonts_are_larger_and_follow_ui_scale(self) -> None:
+        with self._create_app(idle=True) as app:
+            def font_pixels(widget: tk.Widget) -> int:
+                match = re.search(r"-(\d+)", str(widget.cget("font")))
+                self.assertIsNotNone(match)
+                assert match is not None
+                return int(match.group(1))
+
+            records = []
+            for scale in UI_SCALES:
+                app._set_ui_scale(scale)
+                app.root.update_idletasks()
+                card_name = next(iter(app._background_cards.values()))["name"]
+                records.append(
+                    (
+                        scale,
+                        font_pixels(app.capture_button),
+                        font_pixels(app.status_pill),
+                        font_pixels(card_name),
+                        int(app._settings_rail.cget("width")),
+                        int(app._header.cget("height")),
+                    )
+                )
+            for previous, current in zip(records, records[1:]):
+                self.assertLess(previous[1], current[1])
+                self.assertLess(previous[2], current[2])
+                self.assertLess(previous[3], current[3])
+                self.assertLess(previous[4], current[4])
+                self.assertLess(previous[5], current[5])
+            baseline = {round(row[0], 1): row[1:] for row in records}[1.0]
+            self.assertGreaterEqual(baseline[0], 18)
+            self.assertGreaterEqual(baseline[1], 15)
+            self.assertGreaterEqual(baseline[2], 14)
+
+    def test_sidebar_content_fits_width_and_default_height(self) -> None:
+        with self._create_app(idle=True) as app:
+            for scale in UI_SCALES:
+                with self.subTest(scale=scale):
+                    app._set_ui_scale(scale)
+                    app.root.update_idletasks()
+                    canvas_width = (
+                        int(app._settings_rail.cget("width"))
+                        - 2
+                        - app._s(12)
+                    )
+                    self.assertLessEqual(app._rail_inner.winfo_reqwidth(), canvas_width)
+
+            app._set_ui_scale(1.0)
+            app.root.update_idletasks()
+            root_width, root_height = (
+                int(part) for part in WINDOW_GEOMETRY.split("x", 1)
+            )
+            body_width = root_width - 2 * app._s(WINDOW_MARGIN)
+            body_height = root_height - (
+                app._s(10)
+                + app._s(HEADER_HEIGHT)
+                + app._s(4)
+                + app._s(14)
+            )
+            size = app._fit_preview_to_window(
+                body_width=body_width,
+                body_height=body_height,
+            )
+            assert size is not None
+            canvas_height = (
+                size[1]
+                + app._s(STATUS_STRIP_HEIGHT)
+                + app._s(5)
+                + app._s(ACTION_BAR_HEIGHT)
+                + app._s(6)
+                + app._s(HINT_BAR_HEIGHT)
+                - 2
+            )
+            self.assertLessEqual(app._rail_inner.winfo_reqheight(), canvas_height)
+
+    def test_action_and_status_bars_fit_every_ui_scale(self) -> None:
+        with self._create_app(idle=True) as app:
+            for scale in UI_SCALES:
+                with self.subTest(scale=scale):
+                    app._set_ui_scale(scale)
+                    app.root.update_idletasks()
+                    button_row = app._action_button_row
+                    hint_bar = app._hint_bar
+                    status_strip = app._status_strip
+                    self.assertEqual(
+                        int(button_row.cget("height")),
+                        app._s(ACTION_BAR_HEIGHT),
+                    )
+                    self.assertEqual(
+                        int(hint_bar.cget("height")),
+                        app._s(HINT_BAR_HEIGHT),
+                    )
+                    self.assertEqual(
+                        int(status_strip.cget("height")),
+                        app._s(STATUS_STRIP_HEIGHT),
+                    )
+                    button_need = max(
+                        child.winfo_reqheight()
+                        for child in button_row.winfo_children()
+                        if child.winfo_manager()
+                    )
+                    self.assertLessEqual(
+                        button_need,
+                        app._s(ACTION_BAR_HEIGHT) + 1,
+                    )
+                    hint_need = app._hint_label.winfo_reqheight() + 2 * app._s(2)
+                    self.assertLessEqual(
+                        hint_need,
+                        app._s(HINT_BAR_HEIGHT) + 1,
+                    )
+                    status_need = (
+                        sum(
+                            child.winfo_reqheight()
+                            for child in status_strip.winfo_children()
+                            if child.winfo_manager()
+                        )
+                        + app._s(1)
+                    )
+                    self.assertLessEqual(
+                        status_need,
+                        app._s(STATUS_STRIP_HEIGHT) + 1,
+                    )
+
+    def test_error_action_swaps_in_retry_without_overlapping_at_narrowest_layout(self) -> None:
+        with self._create_app(idle=True) as app:
+            app._set_ui_scale(1.2)
+            app.root.update_idletasks()
+            min_body_width = WINDOW_MIN_SIZE[0] - 2 * app._s(WINDOW_MARGIN)
+            preview = app._fit_preview_to_window(
+                body_width=min_body_width,
+                body_height=500,
+            )
+            assert preview is not None
+            action_gap = app._s(14)
+            normal_width = (
+                app.capture_button.winfo_reqwidth()
+                + app.open_folder_button.winfo_reqwidth()
+                + action_gap
+            )
+            self.assertLessEqual(normal_width, preview[0])
+
+            app._handle_worker_error({"message": "test error"})
+            app.root.update_idletasks()
+            self.assertEqual(app.capture_button.winfo_manager(), "")
+            self.assertEqual(app.retry_button.winfo_manager(), "pack")
+            error_width = (
+                app.retry_button.winfo_reqwidth()
+                + app.open_folder_button.winfo_reqwidth()
+                + action_gap
+            )
+            self.assertLessEqual(error_width, preview[0])
+
+            app._worker_state = "starting"
+            app._sync_primary_action()
+            app.root.update_idletasks()
+            self.assertEqual(app.capture_button.winfo_manager(), "pack")
+            self.assertEqual(app.retry_button.winfo_manager(), "")
+
+    def test_help_window_scales_fits_work_area_and_scrolls_when_needed(self) -> None:
+        with self._create_app(idle=True) as app:
+            app.root.deiconify()
+            app.root.geometry("1280x700+0+0")
+            app.root.update()
+
+            def find_scrollbars(widget: tk.Widget) -> list[tk.Widget]:
+                found: list[tk.Widget] = []
+                for child in widget.winfo_children():
+                    if child.winfo_class() == "Scrollbar":
+                        found.append(child)
+                    found.extend(find_scrollbars(child))
+                return found
+
+            work_area = (100, 50, 1800, 1100)
+            for scale in UI_SCALES:
+                with self.subTest(scale=scale, mode="tall-screen"):
+                    app._set_ui_scale(scale)
+                    app.root.update_idletasks()
+                    with patch(
+                        "studio.m1_app.get_screen_work_area",
+                        return_value=work_area,
+                    ):
+                        app._show_help()
+                        app.root.update_idletasks()
+                        app.root.update()
+                    window = app._help_window
+                    assert window is not None
+                    margin = app._s(HELP_SCREEN_MARGIN)
+                    left, top, right, bottom = work_area
+                    self.assertGreaterEqual(window.winfo_x(), left + margin)
+                    self.assertGreaterEqual(window.winfo_y(), top + margin)
+                    self.assertLessEqual(
+                        window.winfo_x() + window.winfo_width(),
+                        right - margin,
+                    )
+                    self.assertLessEqual(
+                        window.winfo_y() + window.winfo_height() + HELP_WINDOW_CHROME,
+                        bottom - margin,
+                    )
+                    self.assertEqual(
+                        window.winfo_width(),
+                        min(app._s(HELP_WIDTH), right - left - 2 * margin),
+                    )
+                    self.assertTrue(
+                        all(
+                            not scrollbar.winfo_manager()
+                            for scrollbar in find_scrollbars(window)
+                        )
+                    )
+                    app._close_help()
+
+            with self.subTest(scale=1.2, mode="small-screen"):
+                app._set_ui_scale(1.2)
+                app.root.update_idletasks()
+                small_area = (0, 0, 1366, 768)
+                with patch(
+                    "studio.m1_app.get_screen_work_area",
+                    return_value=small_area,
+                ):
+                    app._show_help()
+                    app.root.update_idletasks()
+                    app.root.update()
+                window = app._help_window
+                assert window is not None
+                margin = app._s(HELP_SCREEN_MARGIN)
+                self.assertLessEqual(
+                    window.winfo_height() + HELP_WINDOW_CHROME + 2 * margin,
+                    768,
+                )
+                self.assertTrue(
+                    any(
+                        scrollbar.winfo_manager() == "pack"
+                        for scrollbar in find_scrollbars(window)
+                    )
+                )
+                app._close_help()
 
     @staticmethod
     def _pump_until(app: M1Application, predicate, timeout: float = 5.0) -> bool:

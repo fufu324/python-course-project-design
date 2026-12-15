@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import os
 import queue
 import sys
@@ -44,6 +45,17 @@ FLASH_ALPHAS = (0.95, 0.88, 0.68, 0.46, 0.26, 0.10)
 FLASH_STEP_MS = 24
 PREVIEW_MAX_WIDTH = 1280
 BACKGROUND_MODE_CYCLE = ("replace", "blur", "original")
+RAIL_WIDTH = 430
+RAIL_GAP = 24
+WINDOW_MARGIN = 24
+STATUS_STRIP_HEIGHT = 58
+ACTION_BAR_HEIGHT = 70
+HINT_BAR_HEIGHT = 50
+HEADER_HEIGHT = 66
+HELP_WIDTH = 700
+HELP_SCREEN_MARGIN = 12
+HELP_WINDOW_CHROME = 40
+FONT_PIXEL_FACTOR = 1.55
 WINDOW_TITLE = "镜界 · 虚拟背景与 AR 试戴摄影工作室"
 WINDOW_GEOMETRY = "1280x700"
 WINDOW_MIN_SIZE = (1040, 620)
@@ -76,8 +88,23 @@ def _font(
     weight: str = "normal",
     family: str = FONT_FAMILY,
 ) -> tuple[str, int, str]:
-    pixels = max(7, int(round(size * 1.33 * _FONT_SCALE)))
+    pixels = max(10, int(round(size * FONT_PIXEL_FACTOR * _FONT_SCALE)))
     return (family, -pixels, weight)
+
+
+def get_screen_work_area(root: tk.Misc) -> tuple[int, int, int, int]:
+    """Return the usable desktop rectangle, excluding the Windows taskbar."""
+    if os.name == "nt":
+        try:
+            rect = wintypes.RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(
+                0x0030, 0, ctypes.byref(rect), 0
+            ):
+                if rect.right > rect.left and rect.bottom > rect.top:
+                    return rect.left, rect.top, rect.right, rect.bottom
+        except Exception:
+            pass
+    return 0, 0, int(root.winfo_screenwidth()), int(root.winfo_screenheight())
 
 
 def describe_failure(error: BaseException) -> str:
@@ -169,6 +196,9 @@ class M1Application:
         self._person_mode_buttons: dict[str, tk.Button] = {}
         self._help_window: tk.Toplevel | None = None
         self._body: tk.Frame | None = None
+        self._header: tk.Frame | None = None
+        self._header_inner: tk.Frame | None = None
+        self._workspace: tk.Frame | None = None
         self._preview_column: tk.Frame | None = None
         self._preview_shell: tk.Frame | None = None
         self._status_strip: tk.Frame | None = None
@@ -220,19 +250,32 @@ class M1Application:
         self._body.pack(
             fill=tk.BOTH,
             expand=True,
-            padx=self._s(24),
-            pady=(self._s(6), self._s(14)),
+            padx=self._s(WINDOW_MARGIN),
+            pady=(self._s(4), self._s(14)),
         )
         self._body.bind("<Configure>", self._on_body_configure)
-        self._build_settings_panel(self._body)
-        self._build_preview_column(self._body)
+        self._workspace = tk.Frame(self._body, bg=BG_COLOR)
+        self._workspace.pack(anchor="center", expand=True)
+        self._build_settings_panel(self._workspace)
+        self._build_preview_column(self._workspace)
 
     def _build_header(self) -> None:
-        header = tk.Frame(self.root, bg=BG_COLOR, height=self._s(62))
-        header.pack(fill=tk.X, padx=self._s(24), pady=(self._s(12), 0))
+        header = tk.Frame(self.root, bg=BG_COLOR, height=self._s(HEADER_HEIGHT))
+        header.pack(fill=tk.X, pady=(self._s(10), 0))
         header.pack_propagate(False)
+        self._header = header
 
-        brand = tk.Frame(header, bg=BG_COLOR)
+        inner = tk.Frame(
+            header,
+            bg=BG_COLOR,
+            width=self._s(PREVIEW_WIDTH + RAIL_GAP + RAIL_WIDTH),
+            height=self._s(HEADER_HEIGHT),
+        )
+        inner.pack(anchor="center", fill=tk.Y)
+        inner.pack_propagate(False)
+        self._header_inner = inner
+
+        brand = tk.Frame(inner, bg=BG_COLOR)
         brand.pack(side=tk.LEFT, fill=tk.Y)
         mark_size = self._s(38)
         mark = tk.Canvas(
@@ -250,7 +293,11 @@ class M1Application:
             fill="#FFFFFF",
             font=_font(13, "bold"),
         )
-        mark.pack(side=tk.LEFT, pady=self._s(4), padx=(0, self._s(10)))
+        mark.pack(
+            side=tk.LEFT,
+            pady=max(0, (self._s(HEADER_HEIGHT) - mark_size) // 2),
+            padx=(0, self._s(10)),
+        )
 
         titles = tk.Frame(brand, bg=BG_COLOR)
         titles.pack(side=tk.LEFT)
@@ -259,18 +306,18 @@ class M1Application:
             text="镜界工作室",
             bg=BG_COLOR,
             fg=INK_COLOR,
-            font=_font(17, "bold"),
+            font=_font(18, "bold"),
         ).pack(anchor="w")
         tk.Label(
             titles,
             text="虚拟背景 · AR 试戴 · 互动拍照",
             bg=BG_COLOR,
             fg=MUTED_COLOR,
-            font=_font(9),
+            font=_font(10),
         ).pack(anchor="w", pady=(1, 0))
 
         self.exit_button = tk.Button(
-            header,
+            inner,
             text="退出",
             command=self._on_window_close,
             bg=BG_COLOR,
@@ -283,11 +330,11 @@ class M1Application:
             pady=self._s(8),
             cursor="hand2",
             takefocus=0,
-            font=_font(9, "bold"),
+            font=_font(10, "bold"),
         )
         self.exit_button.pack(side=tk.RIGHT, pady=self._s(10))
         self.help_button = tk.Button(
-            header,
+            inner,
             text="操作说明  F1",
             command=self._show_help,
             bg="#FFFFFF",
@@ -300,28 +347,28 @@ class M1Application:
             pady=self._s(7),
             cursor="hand2",
             takefocus=0,
-            font=_font(9, "bold"),
+            font=_font(10, "bold"),
         )
         self.help_button.pack(side=tk.RIGHT, padx=(0, self._s(8)), pady=self._s(10))
         self.status_pill = tk.Label(
-            header,
+            inner,
             text="准备启动",
             bg="#E7ECE8",
             fg=PRIMARY_COLOR,
-            font=_font(9, "bold"),
+            font=_font(10, "bold"),
             padx=self._s(14),
             pady=self._s(7),
         )
         self.status_pill.pack(side=tk.RIGHT, padx=(0, self._s(12)), pady=self._s(10))
 
-        zoom_group = tk.Frame(header, bg=BG_COLOR)
+        zoom_group = tk.Frame(inner, bg=BG_COLOR)
         zoom_group.pack(side=tk.RIGHT, padx=(0, self._s(12)), pady=self._s(10))
         tk.Label(
             zoom_group,
             text="界面",
             bg=BG_COLOR,
             fg=MUTED_COLOR,
-            font=_font(8, "bold"),
+            font=_font(9, "bold"),
         ).pack(side=tk.LEFT, padx=(0, self._s(5)))
         zoom_button_style = {
             "bg": "#FFFFFF",
@@ -335,7 +382,7 @@ class M1Application:
             "pady": self._s(5),
             "cursor": "hand2",
             "takefocus": 0,
-            "font": _font(9, "bold"),
+            "font": _font(10, "bold"),
         }
         self.zoom_out_button = tk.Button(
             zoom_group,
@@ -364,10 +411,8 @@ class M1Application:
         self.zoom_in_button.pack(side=tk.LEFT)
 
     def _build_preview_column(self, body: tk.Frame) -> None:
-        left = tk.Frame(body, bg=BG_COLOR)
-        left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        column = tk.Frame(left, bg=BG_COLOR)
-        column.pack(fill=tk.BOTH, expand=True)
+        column = tk.Frame(body, bg=BG_COLOR)
+        column.pack(side=tk.LEFT, fill=tk.Y)
         self._preview_column = column
 
         preview_shell = tk.Frame(
@@ -386,12 +431,12 @@ class M1Application:
             text=self._placeholder_text or "正在准备实时预览…",
             bg=PREVIEW_BG,
             fg="#D2DDD7",
-            font=_font(13),
+            font=_font(14),
             justify="center",
         )
         self.preview_label.pack(fill=tk.BOTH, expand=True)
 
-        status_strip = tk.Frame(column, bg=BG_COLOR, height=self._s(48))
+        status_strip = tk.Frame(column, bg=BG_COLOR, height=self._s(STATUS_STRIP_HEIGHT))
         status_strip.pack(fill=tk.X, pady=(self._s(5), 0))
         status_strip.pack_propagate(False)
         self._status_strip = status_strip
@@ -431,13 +476,21 @@ class M1Application:
             anchor="w",
         ).pack(fill=tk.X, pady=(self._s(1), 0))
 
-        action_bar = tk.Frame(column, bg=BG_COLOR, height=self._s(64))
+        action_bar = tk.Frame(column, bg=BG_COLOR)
         action_bar.pack(fill=tk.X, pady=(self._s(6), 0))
-        action_bar.pack_propagate(False)
         self._action_bar = action_bar
 
-        self.capture_button = tk.Button(
+        button_row = tk.Frame(
             action_bar,
+            bg=BG_COLOR,
+            height=self._s(ACTION_BAR_HEIGHT),
+        )
+        button_row.pack(fill=tk.X)
+        button_row.pack_propagate(False)
+        self._action_button_row = button_row
+
+        self.capture_button = tk.Button(
+            button_row,
             text="拍照保存  Space",
             command=self._request_capture,
             bg=PRIMARY_COLOR,
@@ -452,12 +505,12 @@ class M1Application:
             cursor="hand2",
             takefocus=0,
             state=tk.DISABLED,
-            font=_font(11, "bold"),
+            font=_font(12, "bold"),
         )
-        self.capture_button.pack(side=tk.LEFT, pady=self._s(7))
+        self.capture_button.pack(side=tk.LEFT, pady=self._s(3))
 
         self.retry_button = tk.Button(
-            action_bar,
+            button_row,
             text="重试",
             command=self._start_worker,
             bg=AMBER_COLOR,
@@ -470,11 +523,11 @@ class M1Application:
             pady=self._s(11),
             cursor="hand2",
             takefocus=0,
-            font=_font(10, "bold"),
+            font=_font(11, "bold"),
         )
 
         self.open_folder_button = tk.Button(
-            action_bar,
+            button_row,
             text="打开照片文件夹",
             command=self._open_photos_folder,
             bg="#FFFFFF",
@@ -487,13 +540,22 @@ class M1Application:
             pady=self._s(10),
             cursor="hand2",
             takefocus=0,
-            font=_font(9, "bold"),
+            font=_font(10, "bold"),
         )
-        self.open_folder_button.pack(side=tk.RIGHT, pady=self._s(8))
+        self.open_folder_button.pack(side=tk.RIGHT, pady=self._s(4))
+
+        hint_bar = tk.Frame(
+            action_bar,
+            bg=BG_COLOR,
+            height=self._s(HINT_BAR_HEIGHT),
+        )
+        hint_bar.pack(fill=tk.X)
+        hint_bar.pack_propagate(False)
+        self._hint_bar = hint_bar
 
         self.hint_var = tk.StringVar(value=MODEL_LOAD_HINT)
         self._hint_label = tk.Label(
-            action_bar,
+            hint_bar,
             textvariable=self.hint_var,
             bg=BG_COLOR,
             fg=MUTED_COLOR,
@@ -503,21 +565,26 @@ class M1Application:
             wraplength=300,
         )
         self._hint_label.pack(
-            side=tk.LEFT,
             fill=tk.X,
-            expand=True,
-            padx=(self._s(16), self._s(8)),
+            padx=self._s(2),
+            pady=self._s(2),
         )
 
     def _build_settings_panel(self, body: tk.Frame) -> None:
         rail = tk.Frame(
             body,
-            width=self._s(380),
+            width=self._s(RAIL_WIDTH),
+            height=self._preview_size[1]
+            + self._s(STATUS_STRIP_HEIGHT)
+            + self._s(5)
+            + self._s(6)
+            + self._s(ACTION_BAR_HEIGHT)
+            + self._s(HINT_BAR_HEIGHT),
             bg=PANEL_COLOR,
             highlightthickness=1,
             highlightbackground="#D2DCD6",
         )
-        rail.pack(side=tk.RIGHT, fill=tk.Y, padx=(self._s(24), 0))
+        rail.pack(side=tk.RIGHT, anchor="n", padx=(self._s(RAIL_GAP), 0))
         rail.pack_propagate(False)
         self._settings_rail = rail
 
@@ -548,7 +615,7 @@ class M1Application:
             fill=tk.BOTH,
             expand=True,
             padx=self._s(18),
-            pady=self._s(14),
+            pady=self._s(8),
         )
 
         tk.Label(
@@ -556,15 +623,15 @@ class M1Application:
             text="拍摄设置",
             bg=PANEL_COLOR,
             fg=INK_COLOR,
-            font=_font(12, "bold"),
+            font=_font(13, "bold"),
         ).pack(anchor="w")
         tk.Label(
             inner,
             text="选择会立即应用到实时预览，并自动保存。",
             bg=PANEL_COLOR,
             fg=MUTED_COLOR,
-            font=_font(8),
-        ).pack(anchor="w", pady=(2, 8))
+            font=_font(9),
+        ).pack(anchor="w", pady=(1, 4))
 
         self._build_background_section(inner)
         self._build_divider(inner)
@@ -636,7 +703,7 @@ class M1Application:
     def _build_divider(self, parent: tk.Widget) -> None:
         tk.Frame(parent, height=1, bg=LINE_COLOR).pack(
             fill=tk.X,
-            pady=self._s(8),
+            pady=self._s(4),
         )
 
     def _section_label(self, parent: tk.Widget, text: str) -> tk.Label:
@@ -645,7 +712,7 @@ class M1Application:
             text=text,
             bg=PANEL_COLOR,
             fg=INK_COLOR,
-            font=_font(9, "bold"),
+            font=_font(10, "bold"),
         )
         label.pack(anchor="w")
         return label
@@ -653,7 +720,7 @@ class M1Application:
     def _build_background_section(self, parent: tk.Widget) -> None:
         self._section_label(parent, "背景")
         mode_row = tk.Frame(parent, bg=PANEL_COLOR)
-        mode_row.pack(fill=tk.X, pady=(5, 7))
+        mode_row.pack(fill=tk.X, pady=(3, 4))
         for index, (mode, label) in enumerate(
             (
                 ("original", "原始画面"),
@@ -670,7 +737,7 @@ class M1Application:
                 pady=self._s(7),
                 cursor="hand2",
                 takefocus=0,
-                font=_font(9, "bold"),
+                font=_font(10, "bold"),
             )
             button.pack(
                 side=tk.LEFT,
@@ -708,10 +775,10 @@ class M1Application:
                 text=option.name,
                 bg=CARD_BG,
                 fg=INK_COLOR,
-                font=_font(8, "bold"),
+                font=_font(9, "bold"),
                 cursor="hand2",
             )
-            name_label.pack(pady=(self._s(1), self._s(3)))
+            name_label.pack(pady=(0, self._s(2)))
             callback = lambda value=option.id: self._select_background(value)
             for widget in (card, image_label, name_label):
                 widget.bind("<Button-1>", lambda _event, action=callback: action())
@@ -729,7 +796,7 @@ class M1Application:
             text="AR 眼镜",
             bg=PANEL_COLOR,
             fg=INK_COLOR,
-            font=_font(9, "bold"),
+            font=_font(10, "bold"),
         ).pack(side=tk.LEFT)
         self.glasses_enabled_var = tk.BooleanVar(value=self._settings.glasses_enabled)
         self.glasses_checkbox = tk.Checkbutton(
@@ -746,12 +813,12 @@ class M1Application:
             highlightthickness=0,
             cursor="hand2",
             takefocus=0,
-            font=_font(8, "bold"),
+            font=_font(9, "bold"),
         )
         self.glasses_checkbox.pack(side=tk.RIGHT)
 
         cards = tk.Frame(parent, bg=PANEL_COLOR)
-        cards.pack(fill=tk.X, pady=(5, 0))
+        cards.pack(fill=tk.X, pady=(3, 0))
         for column, option in enumerate(ACCESSORIES):
             thumbnail = self._make_accessory_thumbnail(
                 option.path,
@@ -778,10 +845,10 @@ class M1Application:
                 text=option.name,
                 bg=CARD_BG,
                 fg=INK_COLOR,
-                font=_font(8, "bold"),
+                font=_font(9, "bold"),
                 cursor="hand2",
             )
-            name_label.pack(pady=(self._s(1), self._s(3)))
+            name_label.pack(pady=(0, self._s(2)))
             callback = lambda value=option.id: self._select_accessory(value)
             for widget in (card, image_label, name_label):
                 widget.bind("<Button-1>", lambda _event, action=callback: action())
@@ -805,7 +872,7 @@ class M1Application:
                 pady=self._s(7),
                 cursor="hand2",
                 takefocus=0,
-                font=_font(9, "bold"),
+                font=_font(10, "bold"),
             )
             button.pack(
                 side=tk.LEFT,
@@ -820,36 +887,36 @@ class M1Application:
             textvariable=self.person_description_var,
             bg=PANEL_COLOR,
             fg=MUTED_COLOR,
-            font=_font(8),
+            font=_font(9),
             justify="left",
             anchor="w",
-            wraplength=self._s(336),
+            wraplength=self._s(RAIL_WIDTH - 2 * 18 - 16),
         ).pack(fill=tk.X)
 
     def _build_help_strip(self, parent: tk.Widget) -> None:
         strip = tk.Frame(parent, bg=SOFT_PANEL)
-        strip.pack(fill=tk.X, pady=(self._s(8), 0))
+        strip.pack(fill=tk.X, pady=(self._s(5), 0))
         text_group = tk.Frame(strip, bg=SOFT_PANEL)
         text_group.pack(
             side=tk.LEFT,
             fill=tk.X,
             expand=True,
             padx=(self._s(10), self._s(4)),
-            pady=self._s(7),
+            pady=self._s(5),
         )
         tk.Label(
             text_group,
             text="拍摄建议",
             bg=SOFT_PANEL,
             fg=INK_COLOR,
-            font=_font(8, "bold"),
+            font=_font(9, "bold"),
         ).pack(anchor="w")
         tk.Label(
             text_group,
             text="光线充足，正对镜头，保留头部与肩部。",
             bg=SOFT_PANEL,
             fg=MUTED_COLOR,
-            font=_font(8),
+            font=_font(9),
         ).pack(anchor="w", pady=(self._s(1), 0))
         tk.Button(
             strip,
@@ -865,11 +932,11 @@ class M1Application:
             pady=self._s(6),
             cursor="hand2",
             takefocus=0,
-            font=_font(8, "bold"),
+            font=_font(9, "bold"),
         ).pack(
             side=tk.RIGHT,
             padx=(self._s(4), self._s(9)),
-            pady=self._s(9),
+            pady=self._s(6),
         )
 
     def _make_background_thumbnail(self, path: Path, size: tuple[int, int]) -> ImageTk.PhotoImage:
@@ -1110,6 +1177,26 @@ class M1Application:
         self._persist_settings(normalized)
         self.root.after_idle(self._apply_window_layout)
 
+    def _sync_primary_action(self) -> None:
+        if self._worker_state == "error":
+            if self.capture_button.winfo_manager():
+                self.capture_button.pack_forget()
+            if not self.retry_button.winfo_manager():
+                self.retry_button.pack(
+                    side=tk.LEFT,
+                    pady=self._s(3),
+                    before=self.open_folder_button,
+                )
+        else:
+            if self.retry_button.winfo_manager():
+                self.retry_button.pack_forget()
+            if not self.capture_button.winfo_manager():
+                self.capture_button.pack(
+                    side=tk.LEFT,
+                    pady=self._s(3),
+                    before=self.open_folder_button,
+                )
+
     def _restore_ui_state(self) -> None:
         self._set_status(self._status_text, self._status_tone)
         self._set_hint(self._hint_text)
@@ -1119,12 +1206,7 @@ class M1Application:
             self.capture_button.configure(state=tk.NORMAL, text="拍照保存  Space")
         else:
             self.capture_button.configure(state=tk.DISABLED, text="拍照保存  Space")
-        if self._worker_state == "error" and not self.retry_button.winfo_manager():
-            self.retry_button.pack(
-                side=tk.LEFT,
-                padx=(self._s(10), 0),
-                pady=self._s(7),
-            )
+        self._sync_primary_action()
         if self._last_preview_frame is not None:
             self._update_preview_display(self._last_preview_frame, force=True)
         else:
@@ -1172,10 +1254,14 @@ class M1Application:
         height = int(body_height if body_height is not None else self._body.winfo_height())
         if width <= 1 or height <= 1:
             return None
-        rail_width = self._s(380)
-        rail_gap = self._s(24)
+        rail_width = self._s(RAIL_WIDTH)
+        rail_gap = self._s(RAIL_GAP)
         vertical_extra = (
-            self._s(48) + self._s(5) + self._s(64) + self._s(6)
+            self._s(STATUS_STRIP_HEIGHT)
+            + self._s(5)
+            + self._s(ACTION_BAR_HEIGHT)
+            + self._s(6)
+            + self._s(HINT_BAR_HEIGHT)
         )
         available_width = max(1, width - rail_width - rail_gap)
         available_height = max(1, height - vertical_extra)
@@ -1194,15 +1280,14 @@ class M1Application:
         changed = new_size != self._preview_size
         self._preview_size = new_size
         self._preview_shell.configure(width=preview_width, height=preview_height)
-        fixed_width = (
-            self.capture_button.winfo_reqwidth()
-            + self.open_folder_button.winfo_reqwidth()
-        )
-        if self.retry_button.winfo_manager():
-            fixed_width += self.retry_button.winfo_reqwidth()
-        hint_padding = self._s(16) + self._s(8) + self._s(4)
+        if self._settings_rail is not None:
+            self._settings_rail.configure(
+                height=max(self._s(160), preview_height + vertical_extra)
+            )
+        if self._header_inner is not None:
+            self._header_inner.configure(width=preview_width + rail_gap + rail_width)
         self._hint_label.configure(
-            wraplength=max(self._s(110), preview_width - fixed_width - hint_padding)
+            wraplength=max(self._s(160), preview_width - self._s(20))
         )
         if changed:
             self._cancel_job("_flash_job")
@@ -1290,8 +1375,8 @@ class M1Application:
         self._worker_active = True
         self._worker_state = "starting"
         self._close_after_worker = False
-        self.retry_button.pack_forget()
         self.capture_button.configure(state=tk.DISABLED, text="拍照保存  Space")
+        self._sync_primary_action()
         self._set_status("正在启动", "warning")
         self._set_hint(MODEL_LOAD_HINT)
         self._placeholder("正在启动摄像头与识别模型…")
@@ -1495,6 +1580,7 @@ class M1Application:
         self._worker_state = "running"
         self._set_status("预览中", "ok")
         self.capture_button.configure(state=tk.NORMAL, text="拍照保存  Space")
+        self._sync_primary_action()
         self._set_default_hint()
 
     def _handle_worker_error(self, event: dict[str, Any]) -> None:
@@ -1504,18 +1590,13 @@ class M1Application:
         was_running = bool(event.get("running"))
         message = str(event.get("message", "预览启动失败。"))
         self.capture_button.configure(state=tk.DISABLED, text="拍照保存  Space")
+        self._sync_primary_action()
         self._set_status("预览中断" if was_running else "启动失败", "error")
         self._placeholder(
             f"{'预览已中断' if was_running else '无法启动实时预览'}\n\n"
             f"{message}\n\n请检查设备或素材后点击“重试”。"
         )
         self._set_hint(f"错误：{message}")
-        if not self.retry_button.winfo_manager():
-            self.retry_button.pack(
-                side=tk.LEFT,
-                padx=(self._s(10), 0),
-                pady=self._s(7),
-            )
 
     def _handle_worker_stopped(self) -> None:
         self._worker_active = False
@@ -1749,7 +1830,7 @@ class M1Application:
         window.transient(self.root)
         window.protocol("WM_DELETE_WINDOW", self._close_help)
 
-        header = tk.Frame(window, bg=PRIMARY_COLOR, height=self._s(66))
+        header = tk.Frame(window, bg=PRIMARY_COLOR, height=self._s(72))
         header.pack(fill=tk.X)
         header.pack_propagate(False)
         tk.Label(
@@ -1757,7 +1838,7 @@ class M1Application:
             text="操作说明",
             bg=PRIMARY_COLOR,
             fg="#FFFFFF",
-            font=_font(15, "bold"),
+            font=_font(17, "bold"),
         ).pack(
             anchor="w",
             padx=self._s(24),
@@ -1768,23 +1849,71 @@ class M1Application:
             text="从选择效果到保存照片，只需三步。",
             bg=PRIMARY_COLOR,
             fg="#DCEBE5",
-            font=_font(9),
+            font=_font(10),
         ).pack(anchor="w", padx=self._s(24))
 
-        content = tk.Frame(window, bg=PANEL_COLOR)
+        body = tk.Frame(window, bg=PANEL_COLOR)
+        canvas = tk.Canvas(
+            body,
+            bg=PANEL_COLOR,
+            highlightthickness=0,
+            bd=0,
+            yscrollincrement=self._s(18),
+        )
+        scrollbar = tk.Scrollbar(
+            body,
+            orient=tk.VERTICAL,
+            command=canvas.yview,
+            width=self._s(12),
+        )
+
+        def sync_scrollbar(first: str, last: str) -> None:
+            scrollable = float(first) > 0.0001 or float(last) < 0.9999
+            if scrollable:
+                if not scrollbar.winfo_ismapped():
+                    scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+            elif scrollbar.winfo_ismapped():
+                scrollbar.pack_forget()
+                canvas.yview_moveto(0.0)
+
+        def update_scroll_region() -> None:
+            try:
+                canvas.configure(
+                    scrollregion=(
+                        0,
+                        0,
+                        max(1, canvas.winfo_width()),
+                        max(1, inner.winfo_reqheight()),
+                    )
+                )
+            except tk.TclError:
+                pass
+
+        def on_canvas_configure(event: tk.Event) -> None:
+            canvas.itemconfigure(inner_window, width=event.width)
+            update_scroll_region()
+
+        canvas.configure(yscrollcommand=sync_scrollbar)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        inner = tk.Frame(canvas, bg=PANEL_COLOR)
+        inner_window = canvas.create_window((0, 0), window=inner, anchor="nw")
+        content = tk.Frame(inner, bg=PANEL_COLOR)
         content.pack(
             fill=tk.BOTH,
             expand=True,
             padx=self._s(24),
             pady=self._s(18),
         )
+        inner.bind("<Configure>", lambda _event: update_scroll_region())
+        canvas.bind("<Configure>", on_canvas_configure)
+        wrap_labels: list[tk.Label] = []
 
         tk.Label(
             content,
             text="拍摄流程",
             bg=PANEL_COLOR,
             fg=INK_COLOR,
-            font=_font(10, "bold"),
+            font=_font(11, "bold"),
         ).pack(anchor="w")
         steps = (
             "1. 允许摄像头权限，等待实时预览出现；右侧选择原始画面、替换背景或背景虚化。",
@@ -1792,16 +1921,18 @@ class M1Application:
             "3. 点击“拍照保存”或按空格键；保存成功后会有闪屏和快门声音，照片位于 output/photos。",
         )
         for line in steps:
-            tk.Label(
+            label = tk.Label(
                 content,
                 text=line,
                 bg=PANEL_COLOR,
                 fg=MUTED_COLOR,
-                font=_font(9),
+                font=_font(10),
                 justify="left",
                 anchor="w",
-                wraplength=self._s(540),
-            ).pack(fill=tk.X, pady=(self._s(5), 0))
+                wraplength=self._s(640),
+            )
+            label.pack(fill=tk.X, pady=(self._s(5), 0))
+            wrap_labels.append(label)
 
         tk.Frame(content, height=1, bg=LINE_COLOR).pack(
             fill=tk.X,
@@ -1812,7 +1943,7 @@ class M1Application:
             text="快捷键",
             bg=PANEL_COLOR,
             fg=INK_COLOR,
-            font=_font(10, "bold"),
+            font=_font(11, "bold"),
         ).pack(anchor="w")
         shortcuts = (
             ("Space", "拍照保存"),
@@ -1832,10 +1963,10 @@ class M1Application:
                 text=key,
                 bg=SOFT_PANEL,
                 fg=INK_COLOR,
-                font=_font(9, "bold", family="Consolas"),
+                font=_font(10, "bold", family="Consolas"),
                 padx=self._s(8),
                 pady=self._s(4),
-                width=13,
+                width=16,
             )
             key_label.grid(row=row, column=0, sticky="w", pady=self._s(3))
             tk.Label(
@@ -1843,7 +1974,7 @@ class M1Application:
                 text=action,
                 bg=PANEL_COLOR,
                 fg=MUTED_COLOR,
-                font=_font(9),
+                font=_font(10),
             ).grid(
                 row=row,
                 column=1,
@@ -1856,20 +1987,23 @@ class M1Application:
             fill=tk.X,
             pady=self._s(12),
         )
-        tk.Label(
+        usage_label = tk.Label(
             content,
             text="使用提示：保持室内光线均匀，人物距离镜头约 0.6–1.2 米；"
             "窗口大小变化时预览会自动保持 16:9 比例。配置会自动保存，下次启动继续沿用。",
             bg=PANEL_COLOR,
             fg=MUTED_COLOR,
-            font=_font(9),
+            font=_font(10),
             justify="left",
             anchor="w",
-            wraplength=self._s(540),
-        ).pack(fill=tk.X)
+            wraplength=self._s(640),
+        )
+        usage_label.pack(fill=tk.X)
+        wrap_labels.append(usage_label)
 
         footer = tk.Frame(window, bg=PANEL_COLOR)
         footer.pack(
+            side=tk.BOTTOM,
             fill=tk.X,
             padx=self._s(24),
             pady=(0, self._s(20)),
@@ -1888,15 +2022,68 @@ class M1Application:
             pady=self._s(9),
             cursor="hand2",
             takefocus=0,
-            font=_font(9, "bold"),
+            font=_font(10, "bold"),
         ).pack(side=tk.RIGHT)
 
+        body.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+        def on_help_wheel(event: tk.Event) -> str:
+            if not scrollbar.winfo_ismapped():
+                return "break"
+            delta = int(getattr(event, "delta", 0))
+            if delta:
+                units = max(1, abs(delta) // 120)
+                canvas.yview_scroll(-units if delta > 0 else units, "units")
+            return "break"
+
+        def bind_help_wheel(widget: tk.Widget) -> None:
+            widget.bind("<MouseWheel>", on_help_wheel, add="+")
+            for child in widget.winfo_children():
+                bind_help_wheel(child)
+
+        bind_help_wheel(inner)
+        bind_help_wheel(canvas)
+
+        work_left, work_top, work_right, work_bottom = get_screen_work_area(self.root)
+        work_width = max(1, work_right - work_left)
+        work_height = max(1, work_bottom - work_top)
+        screen_margin = self._s(HELP_SCREEN_MARGIN)
+        width = min(self._s(HELP_WIDTH), max(1, work_width - 2 * screen_margin))
+        wrap = max(self._s(160), width - self._s(68))
+        for label in wrap_labels:
+            label.configure(wraplength=wrap)
+        canvas.itemconfigure(inner_window, width=width)
         window.update_idletasks()
-        width = self._s(620)
-        height = max(self._s(560), window.winfo_reqheight())
-        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - width) // 2)
-        y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - height) // 2)
+        inner_height = max(1, inner.winfo_reqheight())
+        canvas.configure(scrollregion=(0, 0, width, inner_height))
+        footer_bottom_pad = self._s(20)
+        natural_height = (
+            header.winfo_reqheight()
+            + footer.winfo_reqheight()
+            + footer_bottom_pad
+            + inner_height
+        )
+        max_height = max(
+            1,
+            work_height - HELP_WINDOW_CHROME - 2 * screen_margin,
+        )
+        height = min(max(self._s(520), natural_height), max_height)
+        outer_height = height + HELP_WINDOW_CHROME
+        desired_x = self.root.winfo_rootx() + (self.root.winfo_width() - width) // 2
+        desired_y = self.root.winfo_rooty() + (
+            self.root.winfo_height() - outer_height
+        ) // 2
+        x = max(
+            work_left + screen_margin,
+            min(desired_x, work_right - width - screen_margin),
+        )
+        y = max(
+            work_top + screen_margin,
+            min(desired_y, work_bottom - outer_height - screen_margin),
+        )
         window.geometry(f"{width}x{height}+{x}+{y}")
+        window.update_idletasks()
+        sync_scrollbar(*canvas.yview())
         window.grab_set()
         window.focus_force()
 
