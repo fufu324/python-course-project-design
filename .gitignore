@@ -1,29 +1,7 @@
-# Python
 __pycache__/
 *.py[cod]
-*$py.class
 .pytest_cache/
-.mypy_cache/
-.ruff_cache/
-
-# Editors and virtual environments
 .venv/
-venv/
 .idea/
-.vscode/
-*.iml
-
-# Runtime data and exported personal results
-data/*
-!data/.gitkeep
-output/*
-!output/.gitkeep
-
-# Local scratch files
-.work/
-tmp/
-*.log
-
-# OS files
-.DS_Store
-Thumbs.db
+output/
+data/
