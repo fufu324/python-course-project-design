@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 
 from studio.catalog import ACCESSORY_IDS, BACKGROUND_IDS
-from studio.m1_app import M1Application
+from studio.m1_app import FLASH_ALPHAS, FLASH_STEP_MS, M1Application
 from studio.vision import VisionResult
 from tests.helpers import make_test_directory, remove_test_directory
 
@@ -83,6 +83,19 @@ class M1WorkflowTests(unittest.TestCase):
                     )
                     self.assertEqual(app._worker_generation, request_generation)
                     self.assertEqual(app._photo_count, 1)
+                    self.assertTrue(app._flash_active)
+                    self.assertEqual(app._flash_index, 1)
+                    self.assertIsNot(app._photo, app._last_preview_photo)
+                    self.assertGreater(FLASH_ALPHAS[0], 0.9)
+                    self.assertTrue(
+                        all(a > b for a, b in zip(FLASH_ALPHAS, FLASH_ALPHAS[1:]))
+                    )
+                    self.assertLessEqual(len(FLASH_ALPHAS) * FLASH_STEP_MS, 180)
+                    self.assertTrue(
+                        self._pump_until(app, lambda: not app._flash_active, timeout=1.0)
+                    )
+                    self.assertIsNone(app._flash_job)
+                    self.assertIs(app._photo, app._last_preview_photo)
                     assert app._last_photo_path is not None
                     saved = cv2.imread(str(app._last_photo_path), cv2.IMREAD_COLOR)
                     self.assertIsNotNone(saved)

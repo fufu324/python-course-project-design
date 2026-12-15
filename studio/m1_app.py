@@ -37,6 +37,8 @@ WORK_HEIGHT = 540
 PREVIEW_WIDTH = 800
 PREVIEW_HEIGHT = 450
 TARGET_FPS = 15.0
+FLASH_ALPHAS = (0.95, 0.88, 0.68, 0.46, 0.26, 0.10)
+FLASH_STEP_MS = 24
 WINDOW_TITLE = "镜界 · 虚拟背景与 AR 试戴摄影工作室"
 WINDOW_GEOMETRY = "1280x700"
 WINDOW_MIN_SIZE = (1260, 680)
@@ -130,6 +132,13 @@ class M1Application:
         self._poll_preview_job: str | None = None
 
         self._photo: ImageTk.PhotoImage | None = None
+        self._last_preview_image: Image.Image | None = None
+        self._last_preview_photo: ImageTk.PhotoImage | None = None
+        self._flash_active = False
+        self._flash_base_image: Image.Image | None = None
+        self._flash_white_image: Image.Image | None = None
+        self._flash_index = 0
+        self._flash_job: str | None = None
         self._thumbnails: list[ImageTk.PhotoImage] = []
         self._background_cards: dict[str, dict[str, Any]] = {}
         self._accessory_cards: dict[str, dict[str, Any]] = {}
@@ -813,6 +822,12 @@ class M1Application:
         messagebox.showerror(title, message, parent=self.root)
 
     def _placeholder(self, text: str) -> None:
+        self._cancel_job("_flash_job")
+        self._flash_active = False
+        self._flash_base_image = None
+        self._flash_white_image = None
+        self._last_preview_image = None
+        self._last_preview_photo = None
         self._photo = None
         self.preview_label.configure(image="", text=text)
 
@@ -859,8 +874,11 @@ class M1Application:
         self._cancel_job("_start_worker_job")
         self._cancel_job("_poll_preview_job")
         self._cancel_job("_hint_job")
+        self._cancel_job("_flash_job")
+        self._flash_active = False
         if not keep_events:
             self._cancel_job("_poll_events_job")
+
     def _worker_main(self, generation: int) -> None:
         tracker = PerformanceTracker(target_fps=TARGET_FPS)
         vision: VisionProcessor | None = None
@@ -1080,6 +1098,51 @@ class M1Application:
             f"照片已保存（第 {self._photo_count} 张）：{path.name}",
             timeout_ms=4500,
         )
+        self._trigger_capture_flash()
+
+    def _trigger_capture_flash(self) -> None:
+        if self._closing:
+            return
+        self._cancel_job("_flash_job")
+        if self._last_preview_image is None:
+            base = Image.new("RGB", (PREVIEW_WIDTH, PREVIEW_HEIGHT), PREVIEW_BG)
+        else:
+            base = self._last_preview_image.copy()
+        self._flash_base_image = base
+        self._flash_white_image = Image.new("RGB", base.size, (255, 255, 255))
+        self._flash_index = 0
+        self._flash_active = True
+        self._draw_flash_step()
+
+    def _draw_flash_step(self) -> None:
+        self._flash_job = None
+        base = self._flash_base_image
+        white = self._flash_white_image
+        if self._closing or base is None or white is None:
+            self._flash_active = False
+            return
+        alpha = FLASH_ALPHAS[self._flash_index]
+        frame = Image.blend(base, white, alpha)
+        self._photo = ImageTk.PhotoImage(frame)
+        self.preview_label.configure(image=self._photo, text="")
+        self._flash_index += 1
+        try:
+            if self._flash_index < len(FLASH_ALPHAS):
+                self._flash_job = self.root.after(FLASH_STEP_MS, self._draw_flash_step)
+            else:
+                self._flash_job = self.root.after(FLASH_STEP_MS, self._finish_capture_flash)
+        except tk.TclError:
+            self._flash_active = False
+
+    def _finish_capture_flash(self) -> None:
+        self._flash_job = None
+        self._flash_active = False
+        self._flash_base_image = None
+        self._flash_white_image = None
+        if self._closing or self._last_preview_photo is None:
+            return
+        self._photo = self._last_preview_photo
+        self.preview_label.configure(image=self._photo, text="")
 
     def _handle_photo_failed(self, event: dict[str, Any]) -> None:
         self._capture_pending = False
@@ -1114,8 +1177,13 @@ class M1Application:
                 interpolation=cv2.INTER_AREA,
             )
             rgb = cv2.cvtColor(preview, cv2.COLOR_BGR2RGB)
-            self._photo = ImageTk.PhotoImage(Image.fromarray(rgb))
-            self.preview_label.configure(image=self._photo, text="")
+            preview_image = Image.fromarray(rgb)
+            preview_photo = ImageTk.PhotoImage(preview_image)
+            self._last_preview_image = preview_image
+            self._last_preview_photo = preview_photo
+            if not self._flash_active:
+                self._photo = preview_photo
+                self.preview_label.configure(image=self._photo, text="")
             face_count = int(meta.get("face_count", 0))
             if face_count > 0:
                 self.face_var.set(f"人脸：检测到 {face_count} 人")
