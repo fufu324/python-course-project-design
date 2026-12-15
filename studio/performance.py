@@ -53,7 +53,7 @@ class PerformanceTracker:
         self._previous_subject_present: bool | None = None
         self._face_loss_events = 0
         self._subject_loss_events = 0
-        self._background_mode_frames = {"replace": 0, "blur": 0}
+        self._background_mode_frames = {"original": 0, "replace": 0, "blur": 0}
         self._glasses_enabled_frames = 0
 
     def record_frame(

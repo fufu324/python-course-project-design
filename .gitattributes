@@ -2,3 +2,4 @@
 *.task binary
 *.tflite binary
 *.png binary
+*.wav binary

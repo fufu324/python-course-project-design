@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import math
+import random
+import struct
+import wave
 from pathlib import Path
 from typing import Iterable
 
@@ -11,6 +14,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter
 ROOT = Path(__file__).resolve().parents[1]
 BACKGROUND_DIR = ROOT / "assets" / "backgrounds"
 ACCESSORY_DIR = ROOT / "assets" / "accessories"
+SOUND_DIR = ROOT / "assets" / "sounds"
 
 Color = tuple[int, int, int]
 RGBA = tuple[int, int, int, int]
@@ -397,15 +401,50 @@ def make_cat_eye_glasses() -> None:
     _save_supersampled(image, ACCESSORY_DIR / "cat_eye_glasses.png")
 
 
+def make_shutter_sound() -> None:
+    """Generate a short, original two-stage mechanical shutter click."""
+    sample_rate = 44100
+    duration = 0.22
+    frame_count = int(round(sample_rate * duration))
+    rng = random.Random(20261215)
+    pulses = (
+        (0.006, 0.055, 1480.0, 0.64, 68.0, 0.34),
+        (0.066, 0.090, 760.0, 0.54, 42.0, 0.30),
+        (0.132, 0.050, 1780.0, 0.24, 74.0, 0.20),
+    )
+    values: list[int] = []
+    for index in range(frame_count):
+        t = index / sample_rate
+        noise = rng.uniform(-1.0, 1.0)
+        value = 0.0
+        for start, span, frequency, amplitude, decay, noise_mix in pulses:
+            local = t - start
+            if 0.0 <= local < span:
+                envelope = (1.0 - math.exp(-local * 900.0)) * math.exp(-local * decay)
+                tone = math.sin(2.0 * math.pi * frequency * local) + 0.38 * math.sin(
+                    2.0 * math.pi * frequency * 1.72 * local
+                )
+                value += envelope * amplitude * ((1.0 - noise_mix) * tone + noise_mix * noise)
+        values.append(max(-32767, min(32767, int(round(value * 32767.0)))))
+    SOUND_DIR.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(SOUND_DIR / "shutter.wav"), "wb") as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(sample_rate)
+        output.writeframes(b"".join(struct.pack("<h", value) for value in values))
+
+
 def main() -> None:
     make_sunset_coast()
     make_garden_cafe()
     make_sunglasses()
     make_cat_eye_glasses()
+    make_shutter_sound()
     for name in ("sunset_coast.png", "garden_cafe.png"):
         print(f"Generated {BACKGROUND_DIR / name}")
     for name in ("sun_glasses.png", "cat_eye_glasses.png"):
         print(f"Generated {ACCESSORY_DIR / name}")
+    print(f"Generated {SOUND_DIR / 'shutter.wav'}")
 
 
 if __name__ == "__main__":

@@ -12,24 +12,27 @@ from typing import Any
 
 import cv2
 import tkinter as tk
+import numpy as np
 from PIL import Image, ImageOps, ImageTk
 from tkinter import messagebox
 
 from studio.camera import CameraError, CameraReader
 from studio.catalog import ACCESSORIES, BACKGROUNDS, get_accessory, get_background
+from studio.m1_renderer import StudioRenderer
 from studio.paths import (
     FACE_MODEL_PATH,
     HAND_MODEL_PATH,
     PHOTOS_DIR,
     SEGMENTER_MODEL_PATH,
     SETTINGS_PATH,
+    SHUTTER_SOUND_PATH,
 )
 from studio.performance import PerformanceTracker
 from studio.photos import PhotoSaveError, PhotoStore
 from studio.preview_buffer import PreviewMailbox
 from studio.rendering import AccessoryOverlayBank, BackgroundCompositor, resize_cover
-from studio.settings import AppSettings, SettingsStore, normalize_settings
-from studio.m1_renderer import StudioRenderer
+from studio.settings import AppSettings, SettingsStore, UI_SCALES, normalize_settings
+from studio.sound import ShutterSoundPlayer
 from studio.vision import VisionProcessor
 
 WORK_WIDTH = 960
@@ -39,10 +42,12 @@ PREVIEW_HEIGHT = 450
 TARGET_FPS = 15.0
 FLASH_ALPHAS = (0.95, 0.88, 0.68, 0.46, 0.26, 0.10)
 FLASH_STEP_MS = 24
+PREVIEW_MAX_WIDTH = 1280
+BACKGROUND_MODE_CYCLE = ("replace", "blur", "original")
 WINDOW_TITLE = "镜界 · 虚拟背景与 AR 试戴摄影工作室"
 WINDOW_GEOMETRY = "1280x700"
-WINDOW_MIN_SIZE = (1260, 680)
-DEFAULT_HINT = "空格拍照  ·  B 背景模式  ·  G 眼镜开关  ·  M 人物模式"
+WINDOW_MIN_SIZE = (1040, 620)
+DEFAULT_HINT = "空格拍照 · B 背景模式 · G 眼镜 · M 人物模式 · Ctrl +/- 缩放"
 MODEL_LOAD_HINT = "正在加载 MediaPipe 模型…"
 CAMERA_LOAD_HINT = "正在连接摄像头…"
 ASSET_LOAD_HINT = "正在准备背景与眼镜素材…"
@@ -63,10 +68,16 @@ CARD_BG = "#F5F7F5"
 CARD_DISABLED_BG = "#F0F2F0"
 SOFT_PANEL = "#E8EFEA"
 FONT_FAMILY = "Microsoft YaHei UI"
+_FONT_SCALE = 1.0
 
 
-def _font(size: int, weight: str = "normal") -> tuple[str, int, str]:
-    return (FONT_FAMILY, size, weight)
+def _font(
+    size: int,
+    weight: str = "normal",
+    family: str = FONT_FAMILY,
+) -> tuple[str, int, str]:
+    pixels = max(7, int(round(size * 1.33 * _FONT_SCALE)))
+    return (family, -pixels, weight)
 
 
 def describe_failure(error: BaseException) -> str:
@@ -104,15 +115,19 @@ def close_vision_quietly(vision: VisionProcessor) -> None:
 
 class M1Application:
     def __init__(self) -> None:
+        global _FONT_SCALE
         self._settings_lock = threading.Lock()
         self._settings_store = SettingsStore(SETTINGS_PATH)
         load_result = self._settings_store.load()
         self._settings = load_result.settings
+        self._ui_scale = self._settings.ui_scale
+        _FONT_SCALE = self._ui_scale
         self._startup_warning = load_result.warning
         self._photo_store = PhotoStore(PHOTOS_DIR)
         self._photo_count = self._photo_store.existing_count()
         self._last_photo_path: Path | None = None
         self._config_error_shown = False
+        self._shutter_sound = ShutterSoundPlayer(SHUTTER_SOUND_PATH)
 
         self._events: queue.Queue[dict[str, Any]] = queue.Queue()
         self._mailbox = PreviewMailbox()
@@ -130,6 +145,14 @@ class M1Application:
         self._start_worker_job: str | None = None
         self._poll_events_job: str | None = None
         self._poll_preview_job: str | None = None
+        self._layout_job: str | None = None
+        self._layout_body_size: tuple[int, int] | None = None
+        self._status_text = "准备启动"
+        self._status_tone = "neutral"
+        self._hint_text = MODEL_LOAD_HINT
+        self._placeholder_text: str | None = None
+        self._preview_size = (PREVIEW_WIDTH, PREVIEW_HEIGHT)
+        self._last_preview_frame: np.ndarray | None = None
 
         self._photo: ImageTk.PhotoImage | None = None
         self._last_preview_image: Image.Image | None = None
@@ -145,6 +168,17 @@ class M1Application:
         self._background_mode_buttons: dict[str, tk.Button] = {}
         self._person_mode_buttons: dict[str, tk.Button] = {}
         self._help_window: tk.Toplevel | None = None
+        self._body: tk.Frame | None = None
+        self._preview_column: tk.Frame | None = None
+        self._preview_shell: tk.Frame | None = None
+        self._status_strip: tk.Frame | None = None
+        self._action_bar: tk.Frame | None = None
+        self._hint_label: tk.Label | None = None
+        self._settings_rail: tk.Frame | None = None
+        self._settings_canvas: tk.Canvas | None = None
+        self._rail_scrollbar: tk.Scrollbar | None = None
+        self._rail_inner: tk.Frame | None = None
+        self._rail_window_id: int | None = None
 
         self.root = tk.Tk()
         self.root.title(WINDOW_TITLE)
@@ -159,6 +193,10 @@ class M1Application:
         self._start_worker_job = self.root.after(80, self._start_worker)
         self._poll_events_job = self.root.after(35, self._poll_events)
         self._poll_preview_job = self.root.after(30, self._poll_preview)
+        self.root.after_idle(self._apply_window_layout)
+
+    def _s(self, value: int) -> int:
+        return max(1, int(round(value * self._ui_scale)))
 
     @classmethod
     def run(cls) -> None:
@@ -178,22 +216,41 @@ class M1Application:
 
     def _build_ui(self) -> None:
         self._build_header()
-        body = tk.Frame(self.root, bg=BG_COLOR)
-        body.pack(fill=tk.BOTH, expand=True, padx=24, pady=(6, 18))
-        self._build_preview_column(body)
-        self._build_settings_panel(body)
+        self._body = tk.Frame(self.root, bg=BG_COLOR)
+        self._body.pack(
+            fill=tk.BOTH,
+            expand=True,
+            padx=self._s(24),
+            pady=(self._s(6), self._s(14)),
+        )
+        self._body.bind("<Configure>", self._on_body_configure)
+        self._build_settings_panel(self._body)
+        self._build_preview_column(self._body)
 
     def _build_header(self) -> None:
-        header = tk.Frame(self.root, bg=BG_COLOR, height=62)
-        header.pack(fill=tk.X, padx=24, pady=(12, 0))
+        header = tk.Frame(self.root, bg=BG_COLOR, height=self._s(62))
+        header.pack(fill=tk.X, padx=self._s(24), pady=(self._s(12), 0))
         header.pack_propagate(False)
 
         brand = tk.Frame(header, bg=BG_COLOR)
         brand.pack(side=tk.LEFT, fill=tk.Y)
-        mark = tk.Canvas(brand, width=38, height=38, bg=BG_COLOR, highlightthickness=0)
-        mark.create_oval(1, 1, 37, 37, fill=PRIMARY_COLOR, outline="")
-        mark.create_text(19, 19, text="镜", fill="#FFFFFF", font=_font(13, "bold"))
-        mark.pack(side=tk.LEFT, pady=4, padx=(0, 10))
+        mark_size = self._s(38)
+        mark = tk.Canvas(
+            brand,
+            width=mark_size,
+            height=mark_size,
+            bg=BG_COLOR,
+            highlightthickness=0,
+        )
+        mark.create_oval(1, 1, mark_size - 1, mark_size - 1, fill=PRIMARY_COLOR, outline="")
+        mark.create_text(
+            mark_size // 2,
+            mark_size // 2,
+            text="镜",
+            fill="#FFFFFF",
+            font=_font(13, "bold"),
+        )
+        mark.pack(side=tk.LEFT, pady=self._s(4), padx=(0, self._s(10)))
 
         titles = tk.Frame(brand, bg=BG_COLOR)
         titles.pack(side=tk.LEFT)
@@ -222,13 +279,13 @@ class M1Application:
             activeforeground=INK_COLOR,
             relief=tk.FLAT,
             bd=0,
-            padx=12,
-            pady=8,
+            padx=self._s(12),
+            pady=self._s(8),
             cursor="hand2",
             takefocus=0,
             font=_font(9, "bold"),
         )
-        self.exit_button.pack(side=tk.RIGHT, pady=10)
+        self.exit_button.pack(side=tk.RIGHT, pady=self._s(10))
         self.help_button = tk.Button(
             header,
             text="操作说明  F1",
@@ -239,41 +296,94 @@ class M1Application:
             activeforeground=INK_COLOR,
             relief=tk.SOLID,
             bd=1,
-            padx=12,
-            pady=7,
+            padx=self._s(12),
+            pady=self._s(7),
             cursor="hand2",
             takefocus=0,
             font=_font(9, "bold"),
         )
-        self.help_button.pack(side=tk.RIGHT, padx=(0, 8), pady=10)
+        self.help_button.pack(side=tk.RIGHT, padx=(0, self._s(8)), pady=self._s(10))
         self.status_pill = tk.Label(
             header,
             text="准备启动",
             bg="#E7ECE8",
             fg=PRIMARY_COLOR,
             font=_font(9, "bold"),
-            padx=14,
-            pady=7,
+            padx=self._s(14),
+            pady=self._s(7),
         )
-        self.status_pill.pack(side=tk.RIGHT, padx=(0, 12), pady=10)
+        self.status_pill.pack(side=tk.RIGHT, padx=(0, self._s(12)), pady=self._s(10))
+
+        zoom_group = tk.Frame(header, bg=BG_COLOR)
+        zoom_group.pack(side=tk.RIGHT, padx=(0, self._s(12)), pady=self._s(10))
+        tk.Label(
+            zoom_group,
+            text="界面",
+            bg=BG_COLOR,
+            fg=MUTED_COLOR,
+            font=_font(8, "bold"),
+        ).pack(side=tk.LEFT, padx=(0, self._s(5)))
+        zoom_button_style = {
+            "bg": "#FFFFFF",
+            "fg": INK_COLOR,
+            "activebackground": "#E4EBE7",
+            "activeforeground": INK_COLOR,
+            "disabledforeground": "#A8B3AE",
+            "relief": tk.SOLID,
+            "bd": 1,
+            "padx": self._s(8),
+            "pady": self._s(5),
+            "cursor": "hand2",
+            "takefocus": 0,
+            "font": _font(9, "bold"),
+        }
+        self.zoom_out_button = tk.Button(
+            zoom_group,
+            text="−",
+            command=lambda: self._zoom_ui(-1),
+            **zoom_button_style,
+        )
+        self.zoom_out_button.pack(side=tk.LEFT)
+        self.zoom_percent_var = tk.StringVar(
+            master=self.root,
+            value=f"{round(self._ui_scale * 100)}%",
+        )
+        self.zoom_percent_button = tk.Button(
+            zoom_group,
+            textvariable=self.zoom_percent_var,
+            command=self._reset_zoom,
+            **zoom_button_style,
+        )
+        self.zoom_percent_button.pack(side=tk.LEFT, padx=self._s(4))
+        self.zoom_in_button = tk.Button(
+            zoom_group,
+            text="+",
+            command=lambda: self._zoom_ui(1),
+            **zoom_button_style,
+        )
+        self.zoom_in_button.pack(side=tk.LEFT)
 
     def _build_preview_column(self, body: tk.Frame) -> None:
         left = tk.Frame(body, bg=BG_COLOR)
-        left.pack(side=tk.LEFT, fill=tk.Y)
+        left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        column = tk.Frame(left, bg=BG_COLOR)
+        column.pack(fill=tk.BOTH, expand=True)
+        self._preview_column = column
 
         preview_shell = tk.Frame(
-            left,
-            width=PREVIEW_WIDTH,
-            height=PREVIEW_HEIGHT,
+            column,
+            width=self._preview_size[0],
+            height=self._preview_size[1],
             bg=PREVIEW_BG,
             highlightthickness=1,
             highlightbackground="#AEBDB6",
         )
-        preview_shell.pack()
+        preview_shell.pack(anchor="n")
         preview_shell.pack_propagate(False)
+        self._preview_shell = preview_shell
         self.preview_label = tk.Label(
             preview_shell,
-            text="正在准备实时预览…",
+            text=self._placeholder_text or "正在准备实时预览…",
             bg=PREVIEW_BG,
             fg="#D2DDD7",
             font=_font(13),
@@ -281,45 +391,50 @@ class M1Application:
         )
         self.preview_label.pack(fill=tk.BOTH, expand=True)
 
-        status_strip = tk.Frame(left, bg=BG_COLOR, height=30)
-        status_strip.pack(fill=tk.X, pady=(5, 0))
+        status_strip = tk.Frame(column, bg=BG_COLOR, height=self._s(48))
+        status_strip.pack(fill=tk.X, pady=(self._s(5), 0))
         status_strip.pack_propagate(False)
+        self._status_strip = status_strip
         self.face_var = tk.StringVar(value="人脸：等待识别")
         self.subject_var = tk.StringVar(value="人物：等待识别")
         self.mode_summary_var = tk.StringVar(value="")
         self.fps_var = tk.StringVar(value="实时性能：--")
+        status_top = tk.Frame(status_strip, bg=BG_COLOR)
+        status_top.pack(fill=tk.X)
         tk.Label(
-            status_strip,
+            status_top,
             textvariable=self.face_var,
             bg=BG_COLOR,
             fg=MUTED_COLOR,
             font=_font(9, "bold"),
         ).pack(side=tk.LEFT)
         tk.Label(
-            status_strip,
+            status_top,
             textvariable=self.subject_var,
             bg=BG_COLOR,
             fg=MUTED_COLOR,
             font=_font(9, "bold"),
-        ).pack(side=tk.LEFT, padx=(16, 0))
+        ).pack(side=tk.LEFT, padx=(self._s(16), 0))
+        tk.Label(
+            status_top,
+            textvariable=self.fps_var,
+            bg=BG_COLOR,
+            fg=MUTED_COLOR,
+            font=_font(9),
+        ).pack(side=tk.RIGHT)
         tk.Label(
             status_strip,
             textvariable=self.mode_summary_var,
             bg=BG_COLOR,
             fg=PRIMARY_COLOR,
             font=_font(9),
-        ).pack(side=tk.LEFT, padx=(16, 0))
-        tk.Label(
-            status_strip,
-            textvariable=self.fps_var,
-            bg=BG_COLOR,
-            fg=MUTED_COLOR,
-            font=_font(9),
-        ).pack(side=tk.RIGHT)
+            anchor="w",
+        ).pack(fill=tk.X, pady=(self._s(1), 0))
 
-        action_bar = tk.Frame(left, bg=BG_COLOR, height=64)
-        action_bar.pack(fill=tk.X, pady=(6, 0))
+        action_bar = tk.Frame(column, bg=BG_COLOR, height=self._s(64))
+        action_bar.pack(fill=tk.X, pady=(self._s(6), 0))
         action_bar.pack_propagate(False)
+        self._action_bar = action_bar
 
         self.capture_button = tk.Button(
             action_bar,
@@ -332,14 +447,14 @@ class M1Application:
             disabledforeground="#DCE6E2",
             relief=tk.FLAT,
             bd=0,
-            padx=22,
-            pady=11,
+            padx=self._s(22),
+            pady=self._s(11),
             cursor="hand2",
             takefocus=0,
             state=tk.DISABLED,
             font=_font(11, "bold"),
         )
-        self.capture_button.pack(side=tk.LEFT, pady=7)
+        self.capture_button.pack(side=tk.LEFT, pady=self._s(7))
 
         self.retry_button = tk.Button(
             action_bar,
@@ -351,8 +466,8 @@ class M1Application:
             activeforeground="#FFFFFF",
             relief=tk.FLAT,
             bd=0,
-            padx=18,
-            pady=11,
+            padx=self._s(18),
+            pady=self._s(11),
             cursor="hand2",
             takefocus=0,
             font=_font(10, "bold"),
@@ -368,16 +483,16 @@ class M1Application:
             activeforeground=INK_COLOR,
             relief=tk.SOLID,
             bd=1,
-            padx=14,
-            pady=10,
+            padx=self._s(14),
+            pady=self._s(10),
             cursor="hand2",
             takefocus=0,
             font=_font(9, "bold"),
         )
-        self.open_folder_button.pack(side=tk.RIGHT, pady=8)
+        self.open_folder_button.pack(side=tk.RIGHT, pady=self._s(8))
 
         self.hint_var = tk.StringVar(value=MODEL_LOAD_HINT)
-        self.hint_label = tk.Label(
+        self._hint_label = tk.Label(
             action_bar,
             textvariable=self.hint_var,
             bg=BG_COLOR,
@@ -385,22 +500,56 @@ class M1Application:
             font=_font(9),
             anchor="w",
             justify="left",
-            wraplength=365,
+            wraplength=300,
         )
-        self.hint_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(16, 8))
+        self._hint_label.pack(
+            side=tk.LEFT,
+            fill=tk.X,
+            expand=True,
+            padx=(self._s(16), self._s(8)),
+        )
 
     def _build_settings_panel(self, body: tk.Frame) -> None:
         rail = tk.Frame(
             body,
-            width=380,
+            width=self._s(380),
             bg=PANEL_COLOR,
             highlightthickness=1,
             highlightbackground="#D2DCD6",
         )
-        rail.pack(side=tk.LEFT, fill=tk.Y, padx=(24, 0))
+        rail.pack(side=tk.RIGHT, fill=tk.Y, padx=(self._s(24), 0))
         rail.pack_propagate(False)
-        inner = tk.Frame(rail, bg=PANEL_COLOR)
-        inner.pack(fill=tk.BOTH, expand=True, padx=18, pady=14)
+        self._settings_rail = rail
+
+        canvas = tk.Canvas(rail, bg=PANEL_COLOR, highlightthickness=0, bd=0)
+        scrollbar = tk.Scrollbar(
+            rail,
+            orient=tk.VERTICAL,
+            command=canvas.yview,
+            width=self._s(12),
+        )
+        canvas.configure(yscrollcommand=self._on_settings_scroll)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self._settings_canvas = canvas
+        self._rail_scrollbar = scrollbar
+
+        rail_inner = tk.Frame(canvas, bg=PANEL_COLOR)
+        self._rail_inner = rail_inner
+        self._rail_window_id = canvas.create_window(
+            (0, 0),
+            window=rail_inner,
+            anchor="nw",
+        )
+        rail_inner.bind("<Configure>", self._on_rail_content_configure)
+        canvas.bind("<Configure>", self._on_rail_canvas_configure)
+
+        inner = tk.Frame(rail_inner, bg=PANEL_COLOR)
+        inner.pack(
+            fill=tk.BOTH,
+            expand=True,
+            padx=self._s(18),
+            pady=self._s(14),
+        )
 
         tk.Label(
             inner,
@@ -424,8 +573,71 @@ class M1Application:
         self._build_person_section(inner)
         self._build_help_strip(inner)
 
+        self._bind_settings_wheel(rail)
+        self.root.after_idle(self._update_rail_scrollbar)
+
+    def _on_rail_canvas_configure(self, event: tk.Event) -> None:
+        if self._settings_canvas is not None and self._rail_window_id is not None:
+            self._settings_canvas.itemconfigure(self._rail_window_id, width=event.width)
+            self.root.after_idle(self._update_rail_scrollbar)
+
+    def _on_rail_content_configure(self, _event: tk.Event) -> None:
+        self._update_rail_scrollbar()
+
+    def _on_settings_scroll(self, first: str, last: str) -> None:
+        scrollbar = self._rail_scrollbar
+        if scrollbar is None:
+            return
+        scrollable = float(first) > 0.0001 or float(last) < 0.9999
+        if scrollable:
+            if not scrollbar.winfo_ismapped():
+                scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        elif scrollbar.winfo_ismapped():
+            scrollbar.pack_forget()
+
+    def _update_rail_scrollbar(self) -> None:
+        canvas = self._settings_canvas
+        inner = self._rail_inner
+        scrollbar = self._rail_scrollbar
+        if canvas is None or inner is None or scrollbar is None:
+            return
+        try:
+            content_height = max(1, inner.winfo_reqheight())
+            view_height = canvas.winfo_height()
+            canvas.configure(
+                scrollregion=(0, 0, max(1, canvas.winfo_width()), content_height)
+            )
+            if view_height > 1 and content_height > view_height + 1:
+                if not scrollbar.winfo_ismapped():
+                    scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+            else:
+                if scrollbar.winfo_ismapped():
+                    scrollbar.pack_forget()
+                canvas.yview_moveto(0.0)
+        except tk.TclError:
+            pass
+
+    def _on_settings_mousewheel(self, event: tk.Event) -> str:
+        canvas = self._settings_canvas
+        scrollbar = self._rail_scrollbar
+        if canvas is None or scrollbar is None or not scrollbar.winfo_ismapped():
+            return "break"
+        delta = int(getattr(event, "delta", 0))
+        if delta:
+            units = max(1, abs(delta) // 120)
+            canvas.yview_scroll(-units if delta > 0 else units, "units")
+        return "break"
+
+    def _bind_settings_wheel(self, widget: tk.Widget) -> None:
+        widget.bind("<MouseWheel>", self._on_settings_mousewheel, add="+")
+        for child in widget.winfo_children():
+            self._bind_settings_wheel(child)
+
     def _build_divider(self, parent: tk.Widget) -> None:
-        tk.Frame(parent, height=1, bg=LINE_COLOR).pack(fill=tk.X, pady=9)
+        tk.Frame(parent, height=1, bg=LINE_COLOR).pack(
+            fill=tk.X,
+            pady=self._s(8),
+        )
 
     def _section_label(self, parent: tk.Widget, text: str) -> tk.Label:
         label = tk.Label(
@@ -442,25 +654,39 @@ class M1Application:
         self._section_label(parent, "背景")
         mode_row = tk.Frame(parent, bg=PANEL_COLOR)
         mode_row.pack(fill=tk.X, pady=(5, 7))
-        for mode, label in (("replace", "替换背景"), ("blur", "背景虚化")):
+        for index, (mode, label) in enumerate(
+            (
+                ("original", "原始画面"),
+                ("replace", "替换背景"),
+                ("blur", "背景虚化"),
+            )
+        ):
             button = tk.Button(
                 mode_row,
                 text=label,
                 command=lambda value=mode: self._change_background_mode(value),
                 relief=tk.FLAT,
                 bd=0,
-                pady=7,
+                pady=self._s(7),
                 cursor="hand2",
                 takefocus=0,
                 font=_font(9, "bold"),
             )
-            button.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5) if mode == "replace" else (5, 0))
+            button.pack(
+                side=tk.LEFT,
+                fill=tk.X,
+                expand=True,
+                padx=(0, self._s(6)) if index < 2 else 0,
+            )
             self._background_mode_buttons[mode] = button
 
         cards = tk.Frame(parent, bg=PANEL_COLOR)
         cards.pack(fill=tk.X)
         for column, option in enumerate(BACKGROUNDS):
-            thumbnail = self._make_background_thumbnail(option.path, (102, 55))
+            thumbnail = self._make_background_thumbnail(
+                option.path,
+                (self._s(102), self._s(55)),
+            )
             card = tk.Frame(
                 cards,
                 bg=CARD_BG,
@@ -468,10 +694,15 @@ class M1Application:
                 highlightbackground=LINE_COLOR,
                 cursor="hand2",
             )
-            card.grid(row=0, column=column, padx=(0, 7) if column < len(BACKGROUNDS) - 1 else 0, sticky="nsew")
+            card.grid(
+                row=0,
+                column=column,
+                padx=(0, self._s(7)) if column < len(BACKGROUNDS) - 1 else 0,
+                sticky="nsew",
+            )
             cards.grid_columnconfigure(column, weight=1, uniform="background-card")
             image_label = tk.Label(card, image=thumbnail, bg=CARD_BG, bd=0, cursor="hand2")
-            image_label.pack(padx=2, pady=(2, 0))
+            image_label.pack(padx=self._s(2), pady=(self._s(2), 0))
             name_label = tk.Label(
                 card,
                 text=option.name,
@@ -480,7 +711,7 @@ class M1Application:
                 font=_font(8, "bold"),
                 cursor="hand2",
             )
-            name_label.pack(pady=(1, 3))
+            name_label.pack(pady=(self._s(1), self._s(3)))
             callback = lambda value=option.id: self._select_background(value)
             for widget in (card, image_label, name_label):
                 widget.bind("<Button-1>", lambda _event, action=callback: action())
@@ -522,7 +753,10 @@ class M1Application:
         cards = tk.Frame(parent, bg=PANEL_COLOR)
         cards.pack(fill=tk.X, pady=(5, 0))
         for column, option in enumerate(ACCESSORIES):
-            thumbnail = self._make_accessory_thumbnail(option.path, (102, 46))
+            thumbnail = self._make_accessory_thumbnail(
+                option.path,
+                (self._s(102), self._s(46)),
+            )
             card = tk.Frame(
                 cards,
                 bg=CARD_BG,
@@ -530,10 +764,15 @@ class M1Application:
                 highlightbackground=LINE_COLOR,
                 cursor="hand2",
             )
-            card.grid(row=0, column=column, padx=(0, 7) if column < len(ACCESSORIES) - 1 else 0, sticky="nsew")
+            card.grid(
+                row=0,
+                column=column,
+                padx=(0, self._s(7)) if column < len(ACCESSORIES) - 1 else 0,
+                sticky="nsew",
+            )
             cards.grid_columnconfigure(column, weight=1, uniform="accessory-card")
             image_label = tk.Label(card, image=thumbnail, bg=CARD_BG, bd=0, cursor="hand2")
-            image_label.pack(padx=2, pady=(2, 0))
+            image_label.pack(padx=self._s(2), pady=(self._s(2), 0))
             name_label = tk.Label(
                 card,
                 text=option.name,
@@ -542,7 +781,7 @@ class M1Application:
                 font=_font(8, "bold"),
                 cursor="hand2",
             )
-            name_label.pack(pady=(1, 3))
+            name_label.pack(pady=(self._s(1), self._s(3)))
             callback = lambda value=option.id: self._select_accessory(value)
             for widget in (card, image_label, name_label):
                 widget.bind("<Button-1>", lambda _event, action=callback: action())
@@ -555,7 +794,7 @@ class M1Application:
     def _build_person_section(self, parent: tk.Widget) -> None:
         self._section_label(parent, "人物模式")
         mode_row = tk.Frame(parent, bg=PANEL_COLOR)
-        mode_row.pack(fill=tk.X, pady=(5, 6))
+        mode_row.pack(fill=tk.X, pady=(self._s(5), self._s(6)))
         for mode, label in (("single", "单人主体"), ("multi", "多人同框")):
             button = tk.Button(
                 mode_row,
@@ -563,12 +802,17 @@ class M1Application:
                 command=lambda value=mode: self._change_person_mode(value),
                 relief=tk.FLAT,
                 bd=0,
-                pady=7,
+                pady=self._s(7),
                 cursor="hand2",
                 takefocus=0,
                 font=_font(9, "bold"),
             )
-            button.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5) if mode == "single" else (5, 0))
+            button.pack(
+                side=tk.LEFT,
+                fill=tk.X,
+                expand=True,
+                padx=(0, self._s(6)) if mode == "single" else 0,
+            )
             self._person_mode_buttons[mode] = button
         self.person_description_var = tk.StringVar()
         tk.Label(
@@ -579,14 +823,20 @@ class M1Application:
             font=_font(8),
             justify="left",
             anchor="w",
-            wraplength=336,
+            wraplength=self._s(336),
         ).pack(fill=tk.X)
 
     def _build_help_strip(self, parent: tk.Widget) -> None:
         strip = tk.Frame(parent, bg=SOFT_PANEL)
-        strip.pack(side=tk.BOTTOM, fill=tk.X, pady=(8, 0))
+        strip.pack(fill=tk.X, pady=(self._s(8), 0))
         text_group = tk.Frame(strip, bg=SOFT_PANEL)
-        text_group.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(10, 4), pady=7)
+        text_group.pack(
+            side=tk.LEFT,
+            fill=tk.X,
+            expand=True,
+            padx=(self._s(10), self._s(4)),
+            pady=self._s(7),
+        )
         tk.Label(
             text_group,
             text="拍摄建议",
@@ -600,7 +850,7 @@ class M1Application:
             bg=SOFT_PANEL,
             fg=MUTED_COLOR,
             font=_font(8),
-        ).pack(anchor="w", pady=(1, 0))
+        ).pack(anchor="w", pady=(self._s(1), 0))
         tk.Button(
             strip,
             text="完整说明",
@@ -611,12 +861,16 @@ class M1Application:
             activeforeground=PRIMARY_COLOR,
             relief=tk.SOLID,
             bd=1,
-            padx=9,
-            pady=6,
+            padx=self._s(9),
+            pady=self._s(6),
             cursor="hand2",
             takefocus=0,
             font=_font(8, "bold"),
-        ).pack(side=tk.RIGHT, padx=(4, 9), pady=9)
+        ).pack(
+            side=tk.RIGHT,
+            padx=(self._s(4), self._s(9)),
+            pady=self._s(9),
+        )
 
     def _make_background_thumbnail(self, path: Path, size: tuple[int, int]) -> ImageTk.PhotoImage:
         with Image.open(path) as source:
@@ -628,7 +882,10 @@ class M1Application:
     def _make_accessory_thumbnail(self, path: Path, size: tuple[int, int]) -> ImageTk.PhotoImage:
         with Image.open(path) as source:
             accessory = source.convert("RGBA")
-            accessory.thumbnail((size[0] - 12, size[1] - 4), Image.Resampling.LANCZOS)
+            accessory.thumbnail(
+                (max(1, size[0] - self._s(12)), max(1, size[1] - self._s(4))),
+                Image.Resampling.LANCZOS,
+            )
         canvas = Image.new("RGBA", size, (245, 247, 245, 255))
         offset = ((size[0] - accessory.width) // 2, (size[1] - accessory.height) // 2)
         canvas.alpha_composite(accessory, offset)
@@ -644,6 +901,13 @@ class M1Application:
         self.root.bind("<KeyPress-G>", self._on_glasses_key)
         self.root.bind("<KeyPress-m>", self._on_person_mode_key)
         self.root.bind("<KeyPress-M>", self._on_person_mode_key)
+        self.root.bind("<Control-KeyPress-plus>", self._on_zoom_in_key)
+        self.root.bind("<Control-KeyPress-equal>", self._on_zoom_in_key)
+        self.root.bind("<Control-KeyPress-KP_Add>", self._on_zoom_in_key)
+        self.root.bind("<Control-KeyPress-minus>", self._on_zoom_out_key)
+        self.root.bind("<Control-KeyPress-KP_Subtract>", self._on_zoom_out_key)
+        self.root.bind("<Control-KeyPress-0>", self._on_zoom_reset_key)
+        self.root.bind("<Control-KeyPress-KP_0>", self._on_zoom_reset_key)
         self.root.bind("<F1>", self._on_help_key)
         self.root.bind("<Escape>", self._on_escape_key)
         for index in range(1, len(BACKGROUNDS) + len(ACCESSORIES) + 1):
@@ -658,8 +922,11 @@ class M1Application:
         with self._settings_lock:
             self._settings = normalized
         self._refresh_controls()
+        self._persist_settings(normalized)
+
+    def _persist_settings(self, settings: AppSettings) -> None:
         try:
-            saved = self._settings_store.save(normalized)
+            saved = self._settings_store.save(settings)
             with self._settings_lock:
                 self._settings = saved
             self._config_error_shown = False
@@ -685,11 +952,11 @@ class M1Application:
         for option in BACKGROUNDS:
             card_info = self._background_cards[option.id]
             selected = settings.background_id == option.id
-            dimmed = settings.background_mode == "blur"
-            background = CARD_DISABLED_BG if dimmed and not selected else CARD_BG
+            dimmed = settings.background_mode != "replace"
+            background = CARD_DISABLED_BG if dimmed else CARD_BG
             card_info["card"].configure(
                 bg=background,
-                highlightbackground=PRIMARY_COLOR if selected else LINE_COLOR,
+                highlightbackground=PRIMARY_COLOR if selected and not dimmed else LINE_COLOR,
             )
             for label in card_info["labels"]:
                 label.configure(bg=background)
@@ -723,13 +990,17 @@ class M1Application:
 
         background_option = get_background(settings.background_id)
         accessory_option = get_accessory(settings.accessory_id)
-        background_text = "虚化" if settings.background_mode == "blur" else background_option.name
+        background_text = {
+            "original": "原始画面",
+            "blur": "虚化",
+        }.get(settings.background_mode, background_option.name)
         if settings.glasses_enabled:
             glasses_text = accessory_option.name
         else:
             glasses_text = "关闭"
         person_text = "多人同框" if settings.glasses_mode == "multi" else "单人主体"
         self.mode_summary_var.set(f"背景：{background_text} · 眼镜：{glasses_text} · {person_text}")
+        self._refresh_zoom_controls()
 
     def _change_background_mode(self, mode: str) -> None:
         if self._closing:
@@ -773,6 +1044,176 @@ class M1Application:
             return
         self._apply_settings(replace(self._settings_snapshot(), glasses_mode=mode))
 
+    def _refresh_zoom_controls(self) -> None:
+        scale = self._settings_snapshot().ui_scale
+        self.zoom_percent_var.set(f"{round(scale * 100)}%")
+        index = min(range(len(UI_SCALES)), key=lambda item: abs(UI_SCALES[item] - scale))
+        self.zoom_out_button.configure(
+            state=tk.NORMAL if index > 0 else tk.DISABLED,
+        )
+        self.zoom_in_button.configure(
+            state=tk.NORMAL if index < len(UI_SCALES) - 1 else tk.DISABLED,
+        )
+
+    def _zoom_ui(self, direction: int) -> None:
+        if self._closing:
+            return
+        current = self._settings_snapshot().ui_scale
+        index = min(range(len(UI_SCALES)), key=lambda item: abs(UI_SCALES[item] - current))
+        target_index = max(0, min(len(UI_SCALES) - 1, index + int(direction)))
+        target = UI_SCALES[target_index]
+        if abs(target - current) < 1e-9:
+            self._refresh_zoom_controls()
+            return
+        self._set_ui_scale(target)
+
+    def _reset_zoom(self) -> None:
+        if self._closing:
+            return
+        if abs(self._settings_snapshot().ui_scale - 1.0) < 1e-9:
+            self._refresh_zoom_controls()
+            return
+        self._set_ui_scale(1.0)
+
+    def _set_ui_scale(self, scale: float) -> None:
+        global _FONT_SCALE
+        normalized, _issues = normalize_settings(
+            replace(self._settings_snapshot(), ui_scale=scale).to_dict()
+        )
+        self._cancel_job("_layout_job")
+        self._cancel_job("_flash_job")
+        self._cancel_job("_hint_job")
+        self._flash_active = False
+        self._flash_base_image = None
+        self._flash_white_image = None
+        if self._help_window is not None and self._help_window.winfo_exists():
+            self._close_help()
+        for child in self.root.winfo_children():
+            child.destroy()
+        self._thumbnails.clear()
+        self._background_cards.clear()
+        self._accessory_cards.clear()
+        self._background_mode_buttons.clear()
+        self._person_mode_buttons.clear()
+        self._photo = None
+        self._last_preview_image = None
+        self._last_preview_photo = None
+        self._layout_body_size = None
+        with self._settings_lock:
+            self._settings = normalized
+        self._ui_scale = normalized.ui_scale
+        _FONT_SCALE = self._ui_scale
+        self._build_ui()
+        self._refresh_controls()
+        self._restore_ui_state()
+        self._bind_shortcuts()
+        self._persist_settings(normalized)
+        self.root.after_idle(self._apply_window_layout)
+
+    def _restore_ui_state(self) -> None:
+        self._set_status(self._status_text, self._status_tone)
+        self._set_hint(self._hint_text)
+        if self._capture_pending:
+            self.capture_button.configure(state=tk.DISABLED, text="正在保存…")
+        elif self._worker_state == "running":
+            self.capture_button.configure(state=tk.NORMAL, text="拍照保存  Space")
+        else:
+            self.capture_button.configure(state=tk.DISABLED, text="拍照保存  Space")
+        if self._worker_state == "error" and not self.retry_button.winfo_manager():
+            self.retry_button.pack(
+                side=tk.LEFT,
+                padx=(self._s(10), 0),
+                pady=self._s(7),
+            )
+        if self._last_preview_frame is not None:
+            self._update_preview_display(self._last_preview_frame, force=True)
+        else:
+            self.preview_label.configure(
+                image="",
+                text=self._placeholder_text or "正在准备实时预览…",
+            )
+
+    def _on_body_configure(self, event: tk.Event) -> None:
+        if self._closing or event.widget is not self._body:
+            return
+        if event.width <= 1 or event.height <= 1:
+            return
+        self._layout_body_size = (int(event.width), int(event.height))
+        self._cancel_job("_layout_job")
+        try:
+            self._layout_job = self.root.after(30, self._apply_window_layout)
+        except tk.TclError:
+            self._layout_job = None
+
+    def _apply_window_layout(self) -> None:
+        self._layout_job = None
+        if self._closing or self._body is None:
+            return
+        if self._layout_body_size is not None:
+            body_width, body_height = self._layout_body_size
+        else:
+            body_width = self._body.winfo_width()
+            body_height = self._body.winfo_height()
+        self._fit_preview_to_window(body_width=body_width, body_height=body_height)
+
+    def _fit_preview_to_window(
+        self,
+        *,
+        body_width: int | None = None,
+        body_height: int | None = None,
+    ) -> tuple[int, int] | None:
+        if (
+            self._closing
+            or self._body is None
+            or self._preview_shell is None
+        ):
+            return None
+        width = int(body_width if body_width is not None else self._body.winfo_width())
+        height = int(body_height if body_height is not None else self._body.winfo_height())
+        if width <= 1 or height <= 1:
+            return None
+        rail_width = self._s(380)
+        rail_gap = self._s(24)
+        vertical_extra = (
+            self._s(48) + self._s(5) + self._s(64) + self._s(6)
+        )
+        available_width = max(1, width - rail_width - rail_gap)
+        available_height = max(1, height - vertical_extra)
+        target_width = min(
+            available_width,
+            int(available_height * 16 / 9),
+            PREVIEW_MAX_WIDTH,
+        )
+        preview_width = max(min(self._s(320), available_width), target_width)
+        preview_width = min(preview_width, available_width)
+        preview_height = max(1, int(round(preview_width * 9 / 16)))
+        if preview_height > available_height:
+            preview_height = max(1, available_height)
+            preview_width = max(1, int(round(preview_height * 16 / 9)))
+        new_size = (preview_width, preview_height)
+        changed = new_size != self._preview_size
+        self._preview_size = new_size
+        self._preview_shell.configure(width=preview_width, height=preview_height)
+        fixed_width = (
+            self.capture_button.winfo_reqwidth()
+            + self.open_folder_button.winfo_reqwidth()
+        )
+        if self.retry_button.winfo_manager():
+            fixed_width += self.retry_button.winfo_reqwidth()
+        hint_padding = self._s(16) + self._s(8) + self._s(4)
+        self._hint_label.configure(
+            wraplength=max(self._s(110), preview_width - fixed_width - hint_padding)
+        )
+        if changed:
+            self._cancel_job("_flash_job")
+            self._flash_active = False
+            self._flash_base_image = None
+            self._flash_white_image = None
+            if self._last_preview_frame is not None:
+                self._update_preview_display(self._last_preview_frame, force=True)
+        self.root.after_idle(self._update_rail_scrollbar)
+        return new_size
+
     def _set_status(self, text: str, tone: str = "neutral") -> None:
         palette = {
             "neutral": ("#E7ECE8", PRIMARY_COLOR),
@@ -782,6 +1223,8 @@ class M1Application:
         }
         background, foreground = palette.get(tone, palette["neutral"])
         self.status_pill.configure(text=text, bg=background, fg=foreground)
+        self._status_text = text
+        self._status_tone = tone if tone in palette else "neutral"
 
     def _set_hint(self, text: str, timeout_ms: int | None = None) -> None:
         if self._hint_job is not None:
@@ -791,6 +1234,7 @@ class M1Application:
                 pass
             self._hint_job = None
         self.hint_var.set(text)
+        self._hint_text = text
         if timeout_ms is not None:
             shown = text
             self._hint_job = self.root.after(
@@ -826,6 +1270,8 @@ class M1Application:
         self._flash_active = False
         self._flash_base_image = None
         self._flash_white_image = None
+        self._placeholder_text = text
+        self._last_preview_frame = None
         self._last_preview_image = None
         self._last_preview_photo = None
         self._photo = None
@@ -875,6 +1321,7 @@ class M1Application:
         self._cancel_job("_poll_preview_job")
         self._cancel_job("_hint_job")
         self._cancel_job("_flash_job")
+        self._cancel_job("_layout_job")
         self._flash_active = False
         if not keep_events:
             self._cancel_job("_poll_events_job")
@@ -1063,8 +1510,12 @@ class M1Application:
             f"{message}\n\n请检查设备或素材后点击“重试”。"
         )
         self._set_hint(f"错误：{message}")
-        if not self.retry_button.winfo_ismapped():
-            self.retry_button.pack(side=tk.LEFT, padx=(10, 0), pady=7)
+        if not self.retry_button.winfo_manager():
+            self.retry_button.pack(
+                side=tk.LEFT,
+                padx=(self._s(10), 0),
+                pady=self._s(7),
+            )
 
     def _handle_worker_stopped(self) -> None:
         self._worker_active = False
@@ -1098,6 +1549,7 @@ class M1Application:
             f"照片已保存（第 {self._photo_count} 张）：{path.name}",
             timeout_ms=4500,
         )
+        self._shutter_sound.play()
         self._trigger_capture_flash()
 
     def _trigger_capture_flash(self) -> None:
@@ -1105,7 +1557,7 @@ class M1Application:
             return
         self._cancel_job("_flash_job")
         if self._last_preview_image is None:
-            base = Image.new("RGB", (PREVIEW_WIDTH, PREVIEW_HEIGHT), PREVIEW_BG)
+            base = Image.new("RGB", self._preview_size, PREVIEW_BG)
         else:
             base = self._last_preview_image.copy()
         self._flash_base_image = base
@@ -1171,19 +1623,7 @@ class M1Application:
         item = self._mailbox.take()
         if item is not None and not self._closing:
             frame, meta = item
-            preview = cv2.resize(
-                frame,
-                (PREVIEW_WIDTH, PREVIEW_HEIGHT),
-                interpolation=cv2.INTER_AREA,
-            )
-            rgb = cv2.cvtColor(preview, cv2.COLOR_BGR2RGB)
-            preview_image = Image.fromarray(rgb)
-            preview_photo = ImageTk.PhotoImage(preview_image)
-            self._last_preview_image = preview_image
-            self._last_preview_photo = preview_photo
-            if not self._flash_active:
-                self._photo = preview_photo
-                self.preview_label.configure(image=self._photo, text="")
+            self._update_preview_display(frame)
             face_count = int(meta.get("face_count", 0))
             if face_count > 0:
                 self.face_var.set(f"人脸：检测到 {face_count} 人")
@@ -1202,6 +1642,30 @@ class M1Application:
             except tk.TclError:
                 pass
 
+    def _update_preview_display(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        force: bool = False,
+    ) -> None:
+        if self._closing:
+            return
+        width, height = self._preview_size
+        interpolation = (
+            cv2.INTER_AREA if width <= frame_bgr.shape[1] else cv2.INTER_LINEAR
+        )
+        preview = cv2.resize(frame_bgr, (width, height), interpolation=interpolation)
+        rgb = cv2.cvtColor(preview, cv2.COLOR_BGR2RGB)
+        preview_image = Image.fromarray(rgb)
+        preview_photo = ImageTk.PhotoImage(preview_image)
+        self._last_preview_frame = frame_bgr
+        self._last_preview_image = preview_image
+        self._last_preview_photo = preview_photo
+        self._placeholder_text = None
+        if force or not self._flash_active:
+            self._photo = preview_photo
+            self.preview_label.configure(image=self._photo, text="")
+
     def _shortcut_blocked(self) -> bool:
         return bool(self._help_window is not None and self._help_window.winfo_exists())
 
@@ -1213,7 +1677,13 @@ class M1Application:
     def _on_background_key(self, _event: tk.Event) -> str:
         if not self._shortcut_blocked() and not self._closing:
             current = self._settings_snapshot().background_mode
-            self._change_background_mode("blur" if current == "replace" else "replace")
+            index = (
+                BACKGROUND_MODE_CYCLE.index(current)
+                if current in BACKGROUND_MODE_CYCLE
+                else 0
+            )
+            next_mode = BACKGROUND_MODE_CYCLE[(index + 1) % len(BACKGROUND_MODE_CYCLE)]
+            self._change_background_mode(next_mode)
         return "break"
 
     def _on_glasses_key(self, _event: tk.Event) -> str:
@@ -1245,6 +1715,21 @@ class M1Application:
             self._show_help()
         return "break"
 
+    def _on_zoom_in_key(self, _event: tk.Event) -> str:
+        if not self._shortcut_blocked():
+            self._zoom_ui(1)
+        return "break"
+
+    def _on_zoom_out_key(self, _event: tk.Event) -> str:
+        if not self._shortcut_blocked():
+            self._zoom_ui(-1)
+        return "break"
+
+    def _on_zoom_reset_key(self, _event: tk.Event) -> str:
+        if not self._shortcut_blocked():
+            self._reset_zoom()
+        return "break"
+
     def _on_escape_key(self, _event: tk.Event) -> str:
         if self._shortcut_blocked():
             self._close_help()
@@ -1264,7 +1749,7 @@ class M1Application:
         window.transient(self.root)
         window.protocol("WM_DELETE_WINDOW", self._close_help)
 
-        header = tk.Frame(window, bg=PRIMARY_COLOR, height=66)
+        header = tk.Frame(window, bg=PRIMARY_COLOR, height=self._s(66))
         header.pack(fill=tk.X)
         header.pack_propagate(False)
         tk.Label(
@@ -1273,17 +1758,26 @@ class M1Application:
             bg=PRIMARY_COLOR,
             fg="#FFFFFF",
             font=_font(15, "bold"),
-        ).pack(anchor="w", padx=24, pady=(12, 0))
+        ).pack(
+            anchor="w",
+            padx=self._s(24),
+            pady=(self._s(12), 0),
+        )
         tk.Label(
             header,
             text="从选择效果到保存照片，只需三步。",
             bg=PRIMARY_COLOR,
             fg="#DCEBE5",
             font=_font(9),
-        ).pack(anchor="w", padx=24)
+        ).pack(anchor="w", padx=self._s(24))
 
         content = tk.Frame(window, bg=PANEL_COLOR)
-        content.pack(fill=tk.BOTH, expand=True, padx=24, pady=18)
+        content.pack(
+            fill=tk.BOTH,
+            expand=True,
+            padx=self._s(24),
+            pady=self._s(18),
+        )
 
         tk.Label(
             content,
@@ -1293,9 +1787,9 @@ class M1Application:
             font=_font(10, "bold"),
         ).pack(anchor="w")
         steps = (
-            "1. 允许摄像头权限，等待实时预览出现；右侧选择背景和 AR 眼镜。",
-            "2. 选择“单人主体”或“多人同框”，让脸部和肩部保持在画面内。",
-            "3. 点击“拍照保存”或按空格键；照片会保存到 output/photos。",
+            "1. 允许摄像头权限，等待实时预览出现；右侧选择原始画面、替换背景或背景虚化。",
+            "2. 选择 AR 眼镜与单人/多人模式；可用右上角 − / + 或 Ctrl + / - 调整界面大小。",
+            "3. 点击“拍照保存”或按空格键；保存成功后会有闪屏和快门声音，照片位于 output/photos。",
         )
         for line in steps:
             tk.Label(
@@ -1306,10 +1800,13 @@ class M1Application:
                 font=_font(9),
                 justify="left",
                 anchor="w",
-                wraplength=540,
-            ).pack(fill=tk.X, pady=(5, 0))
+                wraplength=self._s(540),
+            ).pack(fill=tk.X, pady=(self._s(5), 0))
 
-        tk.Frame(content, height=1, bg=LINE_COLOR).pack(fill=tk.X, pady=14)
+        tk.Frame(content, height=1, bg=LINE_COLOR).pack(
+            fill=tk.X,
+            pady=self._s(12),
+        )
         tk.Label(
             content,
             text="快捷键",
@@ -1319,51 +1816,64 @@ class M1Application:
         ).pack(anchor="w")
         shortcuts = (
             ("Space", "拍照保存"),
-            ("B", "切换背景替换 / 背景虚化"),
+            ("B", "切换背景：替换 / 虚化 / 原始画面"),
             ("G", "开启或关闭 AR 眼镜"),
             ("M", "切换单人主体 / 多人同框"),
             ("1 - 3", "选择背景，并切回替换模式"),
             ("4 - 6", "选择眼镜样式，并开启眼镜"),
-            ("F1", "打开或关闭本说明"),
-            ("Esc", "关闭说明；无弹窗时退出程序"),
+            ("Ctrl + / - / 0", "放大或缩小界面 / 恢复 100%"),
+            ("F1 / Esc", "打开说明 / 关闭说明，无弹窗时退出"),
         )
         grid = tk.Frame(content, bg=PANEL_COLOR)
-        grid.pack(fill=tk.X, pady=(6, 0))
+        grid.pack(fill=tk.X, pady=(self._s(5), 0))
         for row, (key, action) in enumerate(shortcuts):
             key_label = tk.Label(
                 grid,
                 text=key,
                 bg=SOFT_PANEL,
                 fg=INK_COLOR,
-                font=("Consolas", 9, "bold"),
-                padx=8,
-                pady=4,
-                width=9,
+                font=_font(9, "bold", family="Consolas"),
+                padx=self._s(8),
+                pady=self._s(4),
+                width=13,
             )
-            key_label.grid(row=row, column=0, sticky="w", pady=3)
+            key_label.grid(row=row, column=0, sticky="w", pady=self._s(3))
             tk.Label(
                 grid,
                 text=action,
                 bg=PANEL_COLOR,
                 fg=MUTED_COLOR,
                 font=_font(9),
-            ).grid(row=row, column=1, sticky="w", padx=(12, 0), pady=3)
+            ).grid(
+                row=row,
+                column=1,
+                sticky="w",
+                padx=(self._s(12), 0),
+                pady=self._s(3),
+            )
 
-        tk.Frame(content, height=1, bg=LINE_COLOR).pack(fill=tk.X, pady=14)
+        tk.Frame(content, height=1, bg=LINE_COLOR).pack(
+            fill=tk.X,
+            pady=self._s(12),
+        )
         tk.Label(
             content,
             text="使用提示：保持室内光线均匀，人物距离镜头约 0.6–1.2 米；"
-            "多人同框时请避免彼此遮挡。配置会自动保存，下次启动继续沿用。",
+            "窗口大小变化时预览会自动保持 16:9 比例。配置会自动保存，下次启动继续沿用。",
             bg=PANEL_COLOR,
             fg=MUTED_COLOR,
             font=_font(9),
             justify="left",
             anchor="w",
-            wraplength=540,
+            wraplength=self._s(540),
         ).pack(fill=tk.X)
 
         footer = tk.Frame(window, bg=PANEL_COLOR)
-        footer.pack(fill=tk.X, padx=24, pady=(0, 20))
+        footer.pack(
+            fill=tk.X,
+            padx=self._s(24),
+            pady=(0, self._s(20)),
+        )
         tk.Button(
             footer,
             text="知道了  Esc",
@@ -1374,16 +1884,16 @@ class M1Application:
             activeforeground="#FFFFFF",
             relief=tk.FLAT,
             bd=0,
-            padx=20,
-            pady=9,
+            padx=self._s(20),
+            pady=self._s(9),
             cursor="hand2",
             takefocus=0,
             font=_font(9, "bold"),
         ).pack(side=tk.RIGHT)
 
         window.update_idletasks()
-        width = 620
-        height = max(600, window.winfo_reqheight())
+        width = self._s(620)
+        height = max(self._s(560), window.winfo_reqheight())
         x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - width) // 2)
         y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - height) // 2)
         window.geometry(f"{width}x{height}+{x}+{y}")

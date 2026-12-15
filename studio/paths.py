@@ -7,6 +7,7 @@ ASSETS_DIR = PROJECT_ROOT / "assets"
 MODELS_DIR = ASSETS_DIR / "models"
 BACKGROUNDS_DIR = ASSETS_DIR / "backgrounds"
 ACCESSORIES_DIR = ASSETS_DIR / "accessories"
+SOUNDS_DIR = ASSETS_DIR / "sounds"
 DATA_DIR = PROJECT_ROOT / "data"
 OUTPUT_DIR = PROJECT_ROOT / "output"
 PHOTOS_DIR = OUTPUT_DIR / "photos"
@@ -17,6 +18,7 @@ HAND_MODEL_PATH = MODELS_DIR / "hand_landmarker.task"
 SEGMENTER_MODEL_PATH = MODELS_DIR / "selfie_segmenter.tflite"
 DEMO_BACKGROUND_PATH = BACKGROUNDS_DIR / "studio_room.png"
 DEMO_GLASSES_PATH = ACCESSORIES_DIR / "round_glasses.png"
+SHUTTER_SOUND_PATH = SOUNDS_DIR / "shutter.wav"
 
 
 def ensure_output_dir() -> Path:

@@ -59,6 +59,9 @@ class StudioRenderer:
         except KeyError as exc:
             raise ValueError(f"Accessory asset is not loaded: {settings.accessory_id}") from exc
 
+        if settings.background_mode not in {"original", "replace", "blur"}:
+            raise ValueError(f"Unsupported background mode: {settings.background_mode}")
+
         if settings.background_id != self._last_background_id:
             compositor.reset()
             self._last_background_id = settings.background_id
@@ -77,19 +80,24 @@ class StudioRenderer:
             scale_overlay_pose(pose, self.width, self.height) for pose in normalized_poses
         ]
 
-        hand_mask = build_hand_protection_mask(
-            vision_result.hand_landmarks, self.width, self.height
-        )
+        hand_mask = None
+        if settings.background_mode != "original":
+            hand_mask = build_hand_protection_mask(
+                vision_result.hand_landmarks, self.width, self.height
+            )
         subject_mask = isolate_subjects_mask(
             vision_result.selfie_mask,
             [face.anchor for face in selected_faces],
         )
-        composed = compositor.compose(
-            frame_bgr,
-            subject_mask,
-            settings.background_mode,
-            hand_mask=hand_mask,
-        )
+        if settings.background_mode == "original":
+            composed = frame_bgr.copy()
+        else:
+            composed = compositor.compose(
+                frame_bgr,
+                subject_mask,
+                settings.background_mode,
+                hand_mask=hand_mask,
+            )
         if settings.glasses_enabled and pixel_poses:
             composed = overlay_bank.draw(composed, pixel_poses)
         subject_present = bool(

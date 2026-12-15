@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 from dataclasses import asdict, dataclass
@@ -14,7 +15,8 @@ from studio.catalog import (
     DEFAULT_BACKGROUND_ID,
 )
 
-BACKGROUND_MODES = ("replace", "blur")
+BACKGROUND_MODES = ("original", "replace", "blur")
+UI_SCALES = (0.9, 1.0, 1.1, 1.2)
 GLASSES_MODES = ("single", "multi")
 SETTINGS_VERSION = 1
 
@@ -26,6 +28,7 @@ class AppSettings:
     glasses_enabled: bool = True
     accessory_id: str = DEFAULT_ACCESSORY_ID
     glasses_mode: str = "single"
+    ui_scale: float = 1.0
     version: int = SETTINGS_VERSION
 
     def to_dict(self) -> dict[str, Any]:
@@ -89,6 +92,19 @@ def normalize_settings(
         issues.append("人物模式")
         glasses_mode = defaults.glasses_mode
 
+    raw_ui_scale = candidate.get("ui_scale", defaults.ui_scale)
+    ui_scale = defaults.ui_scale
+    if isinstance(raw_ui_scale, bool) or not isinstance(raw_ui_scale, (int, float)):
+        issues.append("界面缩放")
+    elif not math.isfinite(float(raw_ui_scale)):
+        issues.append("界面缩放")
+    else:
+        nearest_scale = min(UI_SCALES, key=lambda value: abs(value - float(raw_ui_scale)))
+        if abs(nearest_scale - float(raw_ui_scale)) > 1e-6:
+            issues.append("界面缩放")
+        else:
+            ui_scale = nearest_scale
+
     return (
         AppSettings(
             background_mode=str(background_mode),
@@ -96,6 +112,7 @@ def normalize_settings(
             glasses_enabled=glasses_enabled,
             accessory_id=str(accessory_id),
             glasses_mode=str(glasses_mode),
+            ui_scale=ui_scale,
         ),
         tuple(issues),
     )
