@@ -8,8 +8,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-LEFT_EYE_INDICES = (33, 133, 159, 145)
-RIGHT_EYE_INDICES = (362, 263, 386, 374)
+# Eye corners stay stable while eyelids move during a blink.
+LEFT_EYE_INDICES = (33, 133)
+RIGHT_EYE_INDICES = (362, 263)
 CANONICAL_EYE_DISTANCE_CM = 6.3
 DEFAULT_DEPTH_TO_EYE_DISTANCE = 8.5
 

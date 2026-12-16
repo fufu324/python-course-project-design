@@ -43,6 +43,9 @@ PREVIEW_HEIGHT = 450
 TARGET_FPS = 15.0
 FLASH_ALPHAS = (0.95, 0.88, 0.68, 0.46, 0.26, 0.10)
 FLASH_STEP_MS = 24
+BURST_HOLD_MS = 350
+BURST_INTERVAL_MS = 120
+CAPTURE_READY_TEXT = "拍照保存  Space"
 PREVIEW_MAX_WIDTH = 1280
 BACKGROUND_MODE_CYCLE = ("replace", "blur", "original")
 RAIL_WIDTH = 430
@@ -59,11 +62,11 @@ FONT_PIXEL_FACTOR = 1.55
 WINDOW_TITLE = "镜界 · 虚拟背景与 AR 试戴摄影工作室"
 WINDOW_GEOMETRY = "1280x700"
 WINDOW_MIN_SIZE = (1040, 620)
-DEFAULT_HINT = "空格拍照 · B 背景模式 · G 眼镜 · M 人物模式 · Ctrl +/- 缩放"
+DEFAULT_HINT = "短按拍照 · 长按连拍 · B 背景 · G 眼镜 · M 人物 · Ctrl +/- 缩放"
 MODEL_LOAD_HINT = "正在加载 MediaPipe 模型…"
 CAMERA_LOAD_HINT = "正在连接摄像头…"
 ASSET_LOAD_HINT = "正在准备背景与眼镜素材…"
-READY_HINT = "准备就绪，点击“拍照保存”或按空格键拍摄。"
+READY_HINT = "准备就绪，点击“拍照保存”或按空格键拍摄；长按可连续拍照。"
 
 BG_COLOR = "#EEF2EF"
 PANEL_COLOR = "#FFFFFF"
@@ -165,6 +168,13 @@ class M1Application:
         self._worker_active = False
         self._worker_state = "idle"
         self._capture_pending = False
+        self._capture_hold_source: str | None = None
+        self._burst_active = False
+        self._burst_stopping = False
+        self._burst_count = 0
+        self._burst_hold_job: str | None = None
+        self._burst_next_job: str | None = None
+        self._suppress_capture_click = False
         self._closing = False
         self._close_after_worker = False
         self._close_deadline_job: str | None = None
@@ -491,8 +501,8 @@ class M1Application:
 
         self.capture_button = tk.Button(
             button_row,
-            text="拍照保存  Space",
-            command=self._request_capture,
+            text=CAPTURE_READY_TEXT,
+            command=self._on_capture_click,
             bg=PRIMARY_COLOR,
             fg="#FFFFFF",
             activebackground=PRIMARY_ACTIVE,
@@ -508,6 +518,8 @@ class M1Application:
             font=_font(12, "bold"),
         )
         self.capture_button.pack(side=tk.LEFT, pady=self._s(3))
+        self.capture_button.bind("<ButtonPress-1>", self._on_capture_button_press)
+        self.capture_button.bind("<ButtonRelease-1>", self._on_capture_button_release)
 
         self.retry_button = tk.Button(
             button_row,
@@ -962,6 +974,7 @@ class M1Application:
 
     def _bind_shortcuts(self) -> None:
         self.root.bind("<KeyPress-space>", self._on_space_key)
+        self.root.bind("<KeyRelease-space>", self._on_space_release)
         self.root.bind("<KeyPress-b>", self._on_background_key)
         self.root.bind("<KeyPress-B>", self._on_background_key)
         self.root.bind("<KeyPress-g>", self._on_glasses_key)
@@ -1150,6 +1163,7 @@ class M1Application:
         self._cancel_job("_layout_job")
         self._cancel_job("_flash_job")
         self._cancel_job("_hint_job")
+        self._reset_burst_state()
         self._flash_active = False
         self._flash_base_image = None
         self._flash_white_image = None
@@ -1177,6 +1191,31 @@ class M1Application:
         self._persist_settings(normalized)
         self.root.after_idle(self._apply_window_layout)
 
+    def _sync_capture_button(self) -> None:
+        if self._burst_active:
+            self.capture_button.configure(
+                state=tk.NORMAL,
+                text=f"连拍中 · {self._burst_count} 张",
+                bg=ACCENT_COLOR,
+                activebackground=ACCENT_ACTIVE,
+            )
+            return
+        self.capture_button.configure(
+            bg=PRIMARY_COLOR,
+            activebackground=PRIMARY_ACTIVE,
+        )
+        if self._closing:
+            self.capture_button.configure(
+                state=tk.DISABLED,
+                text=CAPTURE_READY_TEXT,
+            )
+        elif self._capture_pending:
+            self.capture_button.configure(state=tk.DISABLED, text="正在保存…")
+        elif self._worker_state == "running":
+            self.capture_button.configure(state=tk.NORMAL, text=CAPTURE_READY_TEXT)
+        else:
+            self.capture_button.configure(state=tk.DISABLED, text=CAPTURE_READY_TEXT)
+
     def _sync_primary_action(self) -> None:
         if self._worker_state == "error":
             if self.capture_button.winfo_manager():
@@ -1200,12 +1239,7 @@ class M1Application:
     def _restore_ui_state(self) -> None:
         self._set_status(self._status_text, self._status_tone)
         self._set_hint(self._hint_text)
-        if self._capture_pending:
-            self.capture_button.configure(state=tk.DISABLED, text="正在保存…")
-        elif self._worker_state == "running":
-            self.capture_button.configure(state=tk.NORMAL, text="拍照保存  Space")
-        else:
-            self.capture_button.configure(state=tk.DISABLED, text="拍照保存  Space")
+        self._sync_capture_button()
         self._sync_primary_action()
         if self._last_preview_frame is not None:
             self._update_preview_display(self._last_preview_frame, force=True)
@@ -1371,11 +1405,12 @@ class M1Application:
         self._stop_event.clear()
         self._capture_event.clear()
         self._capture_pending = False
+        self._reset_burst_state()
         self._mailbox = PreviewMailbox()
         self._worker_active = True
         self._worker_state = "starting"
         self._close_after_worker = False
-        self.capture_button.configure(state=tk.DISABLED, text="拍照保存  Space")
+        self._sync_capture_button()
         self._sync_primary_action()
         self._set_status("正在启动", "warning")
         self._set_hint(MODEL_LOAD_HINT)
@@ -1407,6 +1442,7 @@ class M1Application:
         self._cancel_job("_hint_job")
         self._cancel_job("_flash_job")
         self._cancel_job("_layout_job")
+        self._reset_burst_state()
         self._flash_active = False
         if not keep_events:
             self._cancel_job("_poll_events_job")
@@ -1579,7 +1615,7 @@ class M1Application:
             return
         self._worker_state = "running"
         self._set_status("预览中", "ok")
-        self.capture_button.configure(state=tk.NORMAL, text="拍照保存  Space")
+        self._sync_capture_button()
         self._sync_primary_action()
         self._set_default_hint()
 
@@ -1587,9 +1623,10 @@ class M1Application:
         self._worker_state = "error"
         self._capture_pending = False
         self._capture_event.clear()
+        self._reset_burst_state()
         was_running = bool(event.get("running"))
         message = str(event.get("message", "预览启动失败。"))
-        self.capture_button.configure(state=tk.DISABLED, text="拍照保存  Space")
+        self._sync_capture_button()
         self._sync_primary_action()
         self._set_status("预览中断" if was_running else "启动失败", "error")
         self._placeholder(
@@ -1608,30 +1645,190 @@ class M1Application:
             except tk.TclError:
                 pass
 
-    def _request_capture(self) -> None:
-        if self._closing or self._worker_state != "running" or self._capture_pending:
+    def _reset_burst_state(self) -> None:
+        self._cancel_job("_burst_hold_job")
+        self._cancel_job("_burst_next_job")
+        self._capture_hold_source = None
+        self._burst_active = False
+        self._burst_stopping = False
+        self._burst_count = 0
+        self._suppress_capture_click = False
+
+    def _begin_capture_hold(self, source: str) -> bool:
+        if (
+            self._closing
+            or self._worker_state != "running"
+            or self._capture_pending
+            or self._burst_active
+            or self._capture_hold_source is not None
+        ):
+            return False
+        self._cancel_job("_burst_hold_job")
+        self._capture_hold_source = source
+        self._burst_stopping = False
+        self._burst_count = 0
+        self._suppress_capture_click = False
+        try:
+            self._burst_hold_job = self.root.after(BURST_HOLD_MS, self._begin_burst)
+        except tk.TclError:
+            self._burst_hold_job = None
+            self._capture_hold_source = None
+            return False
+        return True
+
+    def _begin_burst(self) -> None:
+        self._burst_hold_job = None
+        if (
+            self._closing
+            or self._worker_state != "running"
+            or self._capture_hold_source is None
+            or self._burst_active
+            or self._capture_pending
+        ):
             return
+        self._burst_active = True
+        self._burst_stopping = False
+        self._burst_count = 0
+        self._sync_capture_button()
+        self._request_burst_capture()
+
+    def _request_burst_capture(self) -> bool:
+        if (
+            self._closing
+            or self._worker_state != "running"
+            or self._capture_pending
+            or not self._burst_active
+            or self._burst_stopping
+        ):
+            return False
         self._capture_pending = True
         self._capture_event.set()
-        self.capture_button.configure(state=tk.DISABLED, text="正在保存…")
+        self._sync_capture_button()
+        self._set_status(f"连拍中 · {self._burst_count} 张", "warning")
+        self._set_hint(f"连拍中：已拍 {self._burst_count} 张，松开结束")
+        return True
+
+    def _schedule_next_burst_capture(self) -> None:
+        self._cancel_job("_burst_next_job")
+        if self._closing or not self._burst_active or self._burst_stopping:
+            return
+        try:
+            self._burst_next_job = self.root.after(
+                BURST_INTERVAL_MS,
+                self._run_scheduled_burst_capture,
+            )
+        except tk.TclError:
+            self._burst_next_job = None
+            self._complete_burst()
+
+    def _run_scheduled_burst_capture(self) -> None:
+        self._burst_next_job = None
+        if self._closing or not self._burst_active or self._burst_stopping:
+            return
+        if not self._request_burst_capture():
+            self._complete_burst()
+
+    def _stop_burst(self) -> None:
+        self._cancel_job("_burst_hold_job")
+        self._cancel_job("_burst_next_job")
+        self._capture_hold_source = None
+        if not self._burst_active:
+            self._sync_capture_button()
+            return
+        if self._capture_pending:
+            self._burst_stopping = True
+            self._sync_capture_button()
+            self._set_hint(f"连拍收尾中：已保存 {self._burst_count} 张…")
+            return
+        self._complete_burst()
+
+    def _complete_burst(self) -> None:
+        count = self._burst_count
+        self._cancel_job("_burst_hold_job")
+        self._cancel_job("_burst_next_job")
+        self._capture_hold_source = None
+        self._burst_active = False
+        self._burst_stopping = False
+        if self._closing:
+            return
+        self._sync_capture_button()
+        if self._worker_state == "running":
+            self._set_status("预览中", "ok")
+        if count > 0:
+            self._set_hint(f"连拍完成：共 {count} 张", timeout_ms=4500)
+        else:
+            self._set_hint("长按已结束，本次未保存照片。", timeout_ms=3000)
+
+    def _abort_burst(self) -> int:
+        count = self._burst_count
+        self._cancel_job("_burst_hold_job")
+        self._cancel_job("_burst_next_job")
+        self._capture_hold_source = None
+        self._burst_active = False
+        self._burst_stopping = False
+        return count
+
+    def _on_capture_button_press(self, _event: tk.Event) -> None:
+        self._begin_capture_hold("button")
+
+    def _on_capture_button_release(self, _event: tk.Event) -> None:
+        if self._capture_hold_source != "button":
+            return
+        if self._burst_active:
+            self._suppress_capture_click = True
+            self._stop_burst()
+            return
+        self._cancel_job("_burst_hold_job")
+        self._capture_hold_source = None
+
+    def _on_capture_click(self) -> None:
+        if self._suppress_capture_click:
+            self._suppress_capture_click = False
+            return
+        if (
+            self._closing
+            or self._worker_state != "running"
+            or self._capture_pending
+            or self._burst_active
+            or self._capture_hold_source is not None
+        ):
+            return
+        self._request_capture()
+
+    def _request_capture(self) -> bool:
+        if self._closing or self._worker_state != "running" or self._capture_pending:
+            return False
+        self._capture_pending = True
+        self._capture_event.set()
+        self._sync_capture_button()
         self._set_hint("正在保存当前画面…")
+        return True
 
     def _handle_photo_saved(self, event: dict[str, Any]) -> None:
         self._capture_pending = False
         if self._closing:
             return
-        if self._worker_state == "running":
-            self.capture_button.configure(state=tk.NORMAL, text="拍照保存  Space")
         path = Path(str(event.get("path", "")))
         self._photo_count += 1
         self._last_photo_path = path
+        self._shutter_sound.play()
+        self._trigger_capture_flash()
+        if self._burst_active:
+            self._burst_count += 1
+            self._sync_capture_button()
+            self._set_status(f"连拍中 · {self._burst_count} 张", "warning")
+            self._set_hint(f"连拍中：已拍 {self._burst_count} 张，松开结束")
+            if self._burst_stopping:
+                self._complete_burst()
+            else:
+                self._schedule_next_burst_capture()
+            return
+        self._sync_capture_button()
         self._set_status("预览中", "ok")
         self._set_hint(
             f"照片已保存（第 {self._photo_count} 张）：{path.name}",
             timeout_ms=4500,
         )
-        self._shutter_sound.play()
-        self._trigger_capture_flash()
 
     def _trigger_capture_flash(self) -> None:
         if self._closing:
@@ -1678,13 +1875,26 @@ class M1Application:
         self.preview_label.configure(image=self._photo, text="")
 
     def _handle_photo_failed(self, event: dict[str, Any]) -> None:
+        was_burst = self._burst_active
         self._capture_pending = False
+        if was_burst:
+            saved_before_failure = self._abort_burst()
+        else:
+            saved_before_failure = self._burst_count
+            self._cancel_job("_burst_hold_job")
+            self._capture_hold_source = None
         if self._closing:
             return
-        if self._worker_state == "running":
-            self.capture_button.configure(state=tk.NORMAL, text="拍照保存  Space")
+        self._sync_capture_button()
         message = str(event.get("message", "照片保存失败。"))
-        self._set_hint(f"保存失败：{message}")
+        if self._worker_state == "running":
+            self._set_status("预览中", "ok")
+        if was_burst and saved_before_failure > 0:
+            self._set_hint(
+                f"连拍已停止：已保存 {saved_before_failure} 张；保存失败：{message}"
+            )
+        else:
+            self._set_hint(f"保存失败：{message}")
         self._show_action_error("拍照保存失败", message)
 
     def _open_photos_folder(self) -> None:
@@ -1752,7 +1962,20 @@ class M1Application:
 
     def _on_space_key(self, _event: tk.Event) -> str:
         if not self._shortcut_blocked():
-            self._request_capture()
+            self._begin_capture_hold("space")
+        return "break"
+
+    def _on_space_release(self, _event: tk.Event) -> str:
+        if self._shortcut_blocked():
+            return "break"
+        if self._capture_hold_source != "space":
+            return "break"
+        if self._burst_active:
+            self._stop_burst()
+            return "break"
+        self._cancel_job("_burst_hold_job")
+        self._capture_hold_source = None
+        self._request_capture()
         return "break"
 
     def _on_background_key(self, _event: tk.Event) -> str:
@@ -1822,6 +2045,8 @@ class M1Application:
         if self._help_window is not None and self._help_window.winfo_exists():
             self._help_window.lift()
             return
+        if self._capture_hold_source is not None or self._burst_active:
+            self._stop_burst()
         window = tk.Toplevel(self.root)
         self._help_window = window
         window.title("操作说明")
@@ -1918,7 +2143,7 @@ class M1Application:
         steps = (
             "1. 允许摄像头权限，等待实时预览出现；右侧选择原始画面、替换背景或背景虚化。",
             "2. 选择 AR 眼镜与单人/多人模式；可用右上角 − / + 或 Ctrl + / - 调整界面大小。",
-            "3. 点击“拍照保存”或按空格键；保存成功后会有闪屏和快门声音，照片位于 output/photos。",
+            "3. 短按“拍照保存”或空格键拍一张；长按连拍并实时显示本次张数，松开结束；保存成功会有闪屏和快门声音。",
         )
         for line in steps:
             label = tk.Label(
@@ -1946,7 +2171,7 @@ class M1Application:
             font=_font(11, "bold"),
         ).pack(anchor="w")
         shortcuts = (
-            ("Space", "拍照保存"),
+            ("Space", "短按拍照 / 长按连拍"),
             ("B", "切换背景：替换 / 虚化 / 原始画面"),
             ("G", "开启或关闭 AR 眼镜"),
             ("M", "切换单人主体 / 多人同框"),
@@ -2122,6 +2347,7 @@ class M1Application:
         if self._closing:
             return
         self._closing = True
+        self._reset_burst_state()
         self._capture_pending = False
         self._capture_event.clear()
         if self._help_window is not None:

@@ -29,6 +29,25 @@ def make_landmarks(eye_a: tuple[float, float], eye_b: tuple[float, float]) -> np
     return points
 
 
+def make_blink_landmarks(
+    eye_a: tuple[float, float],
+    eye_b: tuple[float, float],
+    *,
+    lid_drop: float = 0.0,
+) -> np.ndarray:
+    points = np.zeros((478, 3), dtype=np.float32)
+    for center, (outer, inner, upper, lower) in (
+        (eye_a, (33, 133, 159, 145)),
+        (eye_b, (362, 263, 386, 374)),
+    ):
+        cx, cy = center
+        points[outer, :2] = (cx - 0.02, cy)
+        points[inner, :2] = (cx + 0.02, cy)
+        points[upper, :2] = (cx, cy - 0.012 + lid_drop)
+        points[lower, :2] = (cx, cy + 0.012 + lid_drop)
+    return points
+
+
 class RenderingTests(unittest.TestCase):
     def test_resize_cover_returns_exact_target_and_preserves_square_pixels(self) -> None:
         source = np.zeros((50, 100, 3), dtype=np.uint8)
@@ -174,6 +193,41 @@ class RenderingTests(unittest.TestCase):
             result = overlay.draw(frame, pose_px)
             self.assertEqual(int(result[96, 144, 2]), 255)
             self.assertEqual(int(result[10, 10, 2]), 0)
+        finally:
+            remove_test_directory(temp_dir)
+
+    def test_blinking_eyelids_do_not_move_accessory_pose(self) -> None:
+        temp_dir = make_test_directory()
+        try:
+            asset_path = temp_dir / "glasses.png"
+            cv2.imwrite(str(asset_path), np.full((20, 40, 4), 255, dtype=np.uint8))
+            overlay = AccessoryOverlay(asset_path)
+            eye_a = (0.35, 0.42)
+            eye_b = (0.55, 0.42)
+
+            opened = overlay.update(
+                make_blink_landmarks(eye_a, eye_b, lid_drop=0.0),
+                now=1.0,
+            )
+            blinked = overlay.update(
+                make_blink_landmarks(eye_a, eye_b, lid_drop=0.03),
+                now=1.033,
+            )
+            self.assertIsNotNone(opened)
+            self.assertIsNotNone(blinked)
+            assert opened is not None and blinked is not None
+            self.assertAlmostEqual(blinked.center[0], opened.center[0], places=7)
+            self.assertAlmostEqual(blinked.center[1], opened.center[1], places=7)
+            self.assertAlmostEqual(blinked.eye_distance, opened.eye_distance, places=7)
+
+            overlay.reset()
+            moved = overlay.update(
+                make_blink_landmarks((0.35, 0.45), (0.55, 0.45), lid_drop=0.03),
+                now=2.0,
+            )
+            self.assertIsNotNone(moved)
+            assert moved is not None
+            self.assertAlmostEqual(moved.center[1], 0.45, places=7)
         finally:
             remove_test_directory(temp_dir)
 

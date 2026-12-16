@@ -227,6 +227,211 @@ class M1WorkflowTests(unittest.TestCase):
             self.assertTrue(app._flash_active)
             self.assertEqual(app._photo_count, before_count + 2)
 
+    @staticmethod
+    def _prepare_idle_running_app(app: M1Application) -> FakeShutterSoundPlayer:
+        app._worker_state = "running"
+        app._restore_ui_state()
+        sound = FakeShutterSoundPlayer()
+        app._shutter_sound = sound
+        app._trigger_capture_flash = lambda: None  # type: ignore[method-assign]
+        return sound
+
+    def test_short_capture_click_requests_one_photo_without_burst(self) -> None:
+        with self._create_app(idle=True) as app:
+            self._prepare_idle_running_app(app)
+
+            app._on_capture_button_press(None)
+            self.assertEqual(app._capture_hold_source, "button")
+            self.assertFalse(app._capture_pending)
+
+            app._on_capture_button_release(None)
+            self.assertIsNone(app._capture_hold_source)
+            self.assertFalse(app._burst_active)
+            self.assertFalse(app._capture_pending)
+
+            app._on_capture_click()
+            self.assertTrue(app._capture_pending)
+            self.assertTrue(app._capture_event.is_set())
+            self.assertFalse(app._burst_active)
+            self.assertEqual(str(app.capture_button.cget("state")), tk.DISABLED)
+
+    def test_long_press_button_burst_counts_successes_and_stops_on_release(self) -> None:
+        with self._create_app(idle=True) as app:
+            sound = self._prepare_idle_running_app(app)
+            initial_photo_count = app._photo_count
+            with (
+                patch("studio.m1_app.BURST_HOLD_MS", 15),
+                patch("studio.m1_app.BURST_INTERVAL_MS", 25),
+            ):
+                app._on_capture_button_press(None)
+                self.assertTrue(
+                    self._pump_until(
+                        app,
+                        lambda: app._burst_active and app._capture_pending,
+                        timeout=1.0,
+                    )
+                )
+                self.assertTrue(app._capture_event.is_set())
+                self.assertIn("连拍中", str(app.capture_button.cget("text")))
+                self.assertEqual(str(app.capture_button.cget("state")), tk.NORMAL)
+
+                app._capture_event.clear()
+                app._handle_photo_saved({"path": str(self.photos_dir / "burst1.png")})
+                self.assertEqual(app._burst_count, 1)
+                self.assertIn("1 张", str(app.capture_button.cget("text")))
+                self.assertIn("已拍 1 张", app.hint_var.get())
+
+                self.assertTrue(
+                    self._pump_until(
+                        app,
+                        lambda: app._capture_pending and app._capture_event.is_set(),
+                        timeout=1.0,
+                    )
+                )
+                app._capture_event.clear()
+                app._handle_photo_saved({"path": str(self.photos_dir / "burst2.png")})
+                self.assertEqual(app._burst_count, 2)
+                self.assertIn("2 张", str(app.capture_button.cget("text")))
+
+                app._on_capture_button_release(None)
+                app._on_capture_click()
+                self.assertFalse(app._burst_active)
+                self.assertIsNone(app._burst_next_job)
+                self.assertEqual(app._burst_count, 2)
+                self.assertEqual(str(app.capture_button.cget("text")), "拍照保存  Space")
+                self.assertEqual(str(app.capture_button.cget("state")), tk.NORMAL)
+                self.assertIn("连拍完成：共 2 张", app.hint_var.get())
+                self.assertEqual(app._photo_count, initial_photo_count + 2)
+                self.assertEqual(sound.play_calls, 2)
+                self.assertFalse(app._capture_pending)
+                self.assertFalse(app._capture_event.is_set())
+
+    def test_releasing_burst_waits_for_inflight_photo_and_counts_it(self) -> None:
+        with self._create_app(idle=True) as app:
+            self._prepare_idle_running_app(app)
+            with patch("studio.m1_app.BURST_HOLD_MS", 15):
+                app._on_capture_button_press(None)
+                self.assertTrue(
+                    self._pump_until(
+                        app,
+                        lambda: app._burst_active and app._capture_pending,
+                        timeout=1.0,
+                    )
+                )
+
+                app._on_capture_button_release(None)
+                app._on_capture_click()
+                self.assertTrue(app._burst_active)
+                self.assertTrue(app._burst_stopping)
+                self.assertIn("连拍收尾中", app.hint_var.get())
+
+                app._capture_event.clear()
+                app._handle_photo_saved({"path": str(self.photos_dir / "final.png")})
+                self.assertFalse(app._burst_active)
+                self.assertFalse(app._burst_stopping)
+                self.assertEqual(app._burst_count, 1)
+                self.assertIsNone(app._burst_next_job)
+                self.assertIn("连拍完成：共 1 张", app.hint_var.get())
+                self.assertFalse(app._capture_pending)
+
+    def test_burst_failure_stops_and_does_not_count_failed_photo(self) -> None:
+        with self._create_app(idle=True) as app:
+            self._prepare_idle_running_app(app)
+            initial_photo_count = app._photo_count
+            with (
+                patch("studio.m1_app.BURST_HOLD_MS", 15),
+                patch("studio.m1_app.BURST_INTERVAL_MS", 1000),
+                patch("studio.m1_app.messagebox.showerror") as showerror,
+            ):
+                app._on_capture_button_press(None)
+                self.assertTrue(
+                    self._pump_until(
+                        app,
+                        lambda: app._burst_active and app._capture_pending,
+                        timeout=1.0,
+                    )
+                )
+                app._capture_event.clear()
+                app._handle_photo_saved({"path": str(self.photos_dir / "ok.png")})
+                self.assertEqual(app._burst_count, 1)
+                self.assertIsNotNone(app._burst_next_job)
+
+                app._cancel_job("_burst_next_job")
+                app._run_scheduled_burst_capture()
+                self.assertTrue(app._capture_pending)
+                app._capture_event.clear()
+                app._handle_photo_failed({"message": "磁盘空间不足"})
+                showerror.assert_called_once()
+                self.assertFalse(app._burst_active)
+                self.assertIsNone(app._burst_next_job)
+                self.assertEqual(app._burst_count, 1)
+                self.assertEqual(app._photo_count, initial_photo_count + 1)
+                self.assertEqual(str(app.capture_button.cget("state")), tk.NORMAL)
+                self.assertIn("已保存 1 张", app.hint_var.get())
+                self.assertIn("磁盘空间不足", app.hint_var.get())
+
+    def test_space_short_press_and_long_press_burst_count(self) -> None:
+        with self._create_app(idle=True) as app:
+            self._prepare_idle_running_app(app)
+            app._on_space_key(None)
+            self.assertEqual(app._capture_hold_source, "space")
+            self.assertFalse(app._capture_pending)
+            self.assertEqual(app._on_space_release(None), "break")
+            self.assertTrue(app._capture_pending)
+            self.assertFalse(app._burst_active)
+
+            app._capture_event.clear()
+            app._handle_photo_saved({"path": str(self.photos_dir / "single.png")})
+            self.assertFalse(app._burst_active)
+
+            with (
+                patch("studio.m1_app.BURST_HOLD_MS", 15),
+                patch("studio.m1_app.BURST_INTERVAL_MS", 1000),
+            ):
+                app._on_space_key(None)
+                self.assertTrue(
+                    self._pump_until(
+                        app,
+                        lambda: app._burst_active and app._capture_pending,
+                        timeout=1.0,
+                    )
+                )
+                self.assertEqual(app._on_space_key(None), "break")
+                self.assertEqual(app._burst_count, 0)
+                app._capture_event.clear()
+                app._handle_photo_saved({"path": str(self.photos_dir / "space_burst.png")})
+                self.assertEqual(app._burst_count, 1)
+                self.assertIsNotNone(app._burst_next_job)
+                self.assertEqual(app._on_space_release(None), "break")
+                self.assertFalse(app._burst_active)
+                self.assertIsNone(app._burst_next_job)
+                self.assertIn("连拍完成：共 1 张", app.hint_var.get())
+
+    def test_scale_change_and_worker_error_clear_burst_state(self) -> None:
+        with self._create_app(idle=True) as app:
+            self._prepare_idle_running_app(app)
+            with patch("studio.m1_app.BURST_HOLD_MS", 1000):
+                app._on_capture_button_press(None)
+                self.assertIsNotNone(app._burst_hold_job)
+                app._set_ui_scale(1.1)
+                self.assertIsNone(app._burst_hold_job)
+                self.assertIsNone(app._capture_hold_source)
+                self.assertFalse(app._burst_active)
+                self.assertEqual(app._burst_count, 0)
+
+            app._worker_state = "running"
+            app._restore_ui_state()
+            app._burst_active = True
+            app._burst_count = 3
+            app._capture_pending = True
+            app._capture_event.set()
+            app._handle_worker_error({"message": "摄像头断开", "running": True})
+            self.assertFalse(app._burst_active)
+            self.assertEqual(app._burst_count, 0)
+            self.assertIsNone(app._burst_hold_job)
+            self.assertIsNone(app._burst_next_job)
+            self.assertEqual(str(app.capture_button.cget("state")), tk.DISABLED)
+
     def test_background_modes_cycle_with_shortcut_and_persist(self) -> None:
         with self._create_app(idle=True) as app:
             self.assertEqual(BACKGROUND_MODE_CYCLE, ("replace", "blur", "original"))
