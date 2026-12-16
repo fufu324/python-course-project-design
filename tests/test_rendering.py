@@ -231,6 +231,104 @@ class RenderingTests(unittest.TestCase):
         finally:
             remove_test_directory(temp_dir)
 
+    def test_blink_scale_jitter_is_filtered_and_recovers(self) -> None:
+        temp_dir = make_test_directory()
+        try:
+            asset_path = temp_dir / "glasses.png"
+            cv2.imwrite(str(asset_path), np.full((20, 40, 4), 255, dtype=np.uint8))
+            overlay = AccessoryOverlay(asset_path)
+            center_x = 0.45
+            opened = overlay.update(
+                make_landmarks((center_x - 0.10, 0.42), (center_x + 0.10, 0.42)),
+                now=1.0,
+            )
+            self.assertIsNotNone(opened)
+            assert opened is not None
+
+            # Eye corners briefly drift inward during a blink; the lens size must not follow.
+            max_deviation = 0.0
+            now = 1.0
+            blink_distances = (0.194, 0.188, 0.184, 0.188, 0.194, 0.20, 0.20)
+            for distance in blink_distances:
+                now += 1.0 / 30.0
+                half = distance * 0.5
+                pose = overlay.update(
+                    make_landmarks((center_x - half, 0.42), (center_x + half, 0.42)),
+                    now=now,
+                )
+                self.assertIsNotNone(pose)
+                assert pose is not None
+                self.assertAlmostEqual(pose.center[0], center_x, delta=0.002)
+                deviation = abs(pose.eye_distance - opened.eye_distance) / opened.eye_distance
+                max_deviation = max(max_deviation, deviation)
+            self.assertLess(max_deviation, 0.03)
+
+            for _ in range(30):
+                now += 1.0 / 30.0
+                settled = overlay.update(
+                    make_landmarks((center_x - 0.10, 0.42), (center_x + 0.10, 0.42)),
+                    now=now,
+                )
+            self.assertIsNotNone(settled)
+            assert settled is not None
+            self.assertAlmostEqual(
+                settled.eye_distance,
+                opened.eye_distance,
+                delta=opened.eye_distance * 0.012,
+            )
+        finally:
+            remove_test_directory(temp_dir)
+
+    def test_accessory_scale_follows_sustained_approach_and_recede(self) -> None:
+        temp_dir = make_test_directory()
+        try:
+            asset_path = temp_dir / "glasses.png"
+            cv2.imwrite(str(asset_path), np.full((20, 40, 4), 255, dtype=np.uint8))
+            overlay = AccessoryOverlay(asset_path)
+            center_x = 0.45
+            now = 1.0
+            pose = overlay.update(
+                make_landmarks((center_x - 0.10, 0.42), (center_x + 0.10, 0.42)),
+                now=now,
+            )
+            self.assertIsNotNone(pose)
+
+            for step in range(1, 16):
+                now += 1.0 / 30.0
+                half = (0.20 + 0.10 * step / 15.0) * 0.5
+                pose = overlay.update(
+                    make_landmarks((center_x - half, 0.42), (center_x + half, 0.42)),
+                    now=now,
+                )
+            for _ in range(30):
+                now += 1.0 / 30.0
+                pose = overlay.update(
+                    make_landmarks((center_x - 0.15, 0.42), (center_x + 0.15, 0.42)),
+                    now=now,
+                )
+            self.assertIsNotNone(pose)
+            assert pose is not None
+            self.assertAlmostEqual(pose.eye_distance, 0.30, delta=0.30 * 0.02)
+
+            for step in range(1, 16):
+                now += 1.0 / 30.0
+                half = (0.30 - 0.14 * step / 15.0) * 0.5
+                pose = overlay.update(
+                    make_landmarks((center_x - half, 0.42), (center_x + half, 0.42)),
+                    now=now,
+                )
+            for _ in range(30):
+                now += 1.0 / 30.0
+                pose = overlay.update(
+                    make_landmarks((center_x - 0.08, 0.42), (center_x + 0.08, 0.42)),
+                    now=now,
+                )
+            self.assertIsNotNone(pose)
+            assert pose is not None
+            self.assertAlmostEqual(pose.eye_distance, 0.16, delta=0.16 * 0.02)
+        finally:
+            remove_test_directory(temp_dir)
+
     def test_head_pose_adds_perspective_to_accessory_warp(self) -> None:
         temp_dir = make_test_directory()
         try:

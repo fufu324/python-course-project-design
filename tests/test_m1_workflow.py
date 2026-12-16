@@ -176,7 +176,9 @@ class M1WorkflowTests(unittest.TestCase):
             self.assertEqual(flash_triggers, [True])
             self.assertGreater(FLASH_ALPHAS[0], 0.9)
             self.assertTrue(all(a > b for a, b in zip(FLASH_ALPHAS, FLASH_ALPHAS[1:])))
-            self.assertLessEqual(len(FLASH_ALPHAS) * FLASH_STEP_MS, 180)
+            flash_duration_ms = len(FLASH_ALPHAS) * FLASH_STEP_MS
+            self.assertGreaterEqual(flash_duration_ms, 300)
+            self.assertLessEqual(flash_duration_ms, 600)
             self.assertTrue(self._pump_until(app, lambda: not app._flash_active, timeout=1.0))
             self.assertIsNone(app._flash_job)
             self.assertIs(app._photo, app._last_preview_photo)

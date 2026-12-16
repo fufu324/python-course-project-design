@@ -352,6 +352,10 @@ def scale_overlay_pose(pose: OverlayPose, frame_width: int, frame_height: int) -
     )
 
 
+def _wrap_angle(angle: float) -> float:
+    return (angle + math.pi) % (2.0 * math.pi) - math.pi
+
+
 class AccessoryOverlay:
     """Warp and blend a transparent accessory using stable eye anchors."""
 
@@ -364,6 +368,10 @@ class AccessoryOverlay:
         offset_y_eye_ratio: float = 0.0,
         smoothing_time_constant: float = 0.030,
         grace_seconds: float = 0.24,
+        scale_smoothing_time_constant: float = 0.26,
+        scale_deadband: float = 0.012,
+        depth_smoothing_time_constant: float = 0.22,
+        depth_deadband: float = 0.015,
         reset_after_seconds: float = 0.45,
         shadow_opacity: float = 0.28,
         shadow_blur: float = 1.6,
@@ -388,6 +396,10 @@ class AccessoryOverlay:
         self.offset_x_eye_ratio = float(offset_x_eye_ratio)
         self.offset_y_eye_ratio = float(offset_y_eye_ratio)
         self.smoothing_time_constant = max(0.001, float(smoothing_time_constant))
+        self.scale_smoothing_time_constant = max(0.001, float(scale_smoothing_time_constant))
+        self.scale_deadband = float(np.clip(scale_deadband, 0.0, 0.2))
+        self.depth_smoothing_time_constant = max(0.001, float(depth_smoothing_time_constant))
+        self.depth_deadband = float(np.clip(depth_deadband, 0.0, 0.2))
         self.grace_seconds = max(0.0, float(grace_seconds))
         self.reset_after_seconds = max(self.grace_seconds, float(reset_after_seconds))
         self.shadow_opacity = float(np.clip(shadow_opacity, 0.0, 0.85))
@@ -396,8 +408,11 @@ class AccessoryOverlay:
         self.shadow_offset_y = float(shadow_offset_y)
         self.default_depth_to_eye_distance = float(np.clip(default_depth_to_eye_distance, 4.0, 20.0))
 
-        self._smoothed_eye_a: np.ndarray | None = None
-        self._smoothed_eye_b: np.ndarray | None = None
+        self._smoothed_center: np.ndarray | None = None
+        self._smoothed_distance = 0.0
+        self._smoothed_angle = 0.0
+        self._recent_distances: list[float] = []
+        self._recent_depths: list[float] = []
         self._smoothed_yaw = 0.0
         self._smoothed_pitch = 0.0
         self._smoothed_depth = self.default_depth_to_eye_distance
@@ -405,8 +420,11 @@ class AccessoryOverlay:
         self._last_update_time: float | None = None
 
     def reset(self) -> None:
-        self._smoothed_eye_a = None
-        self._smoothed_eye_b = None
+        self._smoothed_center = None
+        self._smoothed_distance = 0.0
+        self._smoothed_angle = 0.0
+        self._recent_distances = []
+        self._recent_depths = []
         self._smoothed_yaw = 0.0
         self._smoothed_pitch = 0.0
         self._smoothed_depth = self.default_depth_to_eye_distance
@@ -421,68 +439,115 @@ class AccessoryOverlay:
     ) -> OverlayPose | None:
         raw_pose = self._pose_from_landmarks(landmarks, face_transform)
         if raw_pose is not None:
-            raw_a = np.array([raw_pose.eye_a_x, raw_pose.eye_a_y], dtype=np.float64)
-            raw_b = np.array([raw_pose.eye_b_x, raw_pose.eye_b_y], dtype=np.float64)
+            raw_center = np.array(raw_pose.center, dtype=np.float64)
+            raw_distance = float(raw_pose.eye_distance)
+            raw_angle = math.atan2(
+                raw_pose.eye_b_y - raw_pose.eye_a_y,
+                raw_pose.eye_b_x - raw_pose.eye_a_x,
+            )
             gap = 0.0 if self._last_seen_time is None else now - self._last_seen_time
             should_reset = (
-                self._smoothed_eye_a is None
-                or self._smoothed_eye_b is None
-                or gap > self.reset_after_seconds
+                self._smoothed_center is None or gap > self.reset_after_seconds
             )
             if should_reset:
-                self._smoothed_eye_a = raw_a
-                self._smoothed_eye_b = raw_b
+                self._smoothed_center = raw_center
+                self._smoothed_distance = raw_distance
+                self._smoothed_angle = raw_angle
+                self._recent_distances = [raw_distance]
+                self._recent_depths = [raw_pose.depth_to_eye_distance]
                 self._smoothed_yaw = raw_pose.yaw_radians
                 self._smoothed_pitch = raw_pose.pitch_radians
                 self._smoothed_depth = raw_pose.depth_to_eye_distance
             else:
-                delta = max(0.0, now - (self._last_update_time or now))
+                delta = max(
+                    0.0,
+                    now - (self._last_update_time if self._last_update_time is not None else now),
+                )
                 alpha = 1.0 - math.exp(-delta / self.smoothing_time_constant)
                 alpha = float(np.clip(alpha, 0.30, 0.85))
-                translation_motion = max(
-                    float(np.linalg.norm(raw_a - self._smoothed_eye_a)),
-                    float(np.linalg.norm(raw_b - self._smoothed_eye_b)),
-                ) / max(raw_pose.eye_distance, 1e-6)
-                angular_motion = max(
+
+                center_motion = float(
+                    np.linalg.norm(raw_center - self._smoothed_center)
+                ) / max(raw_distance, 1e-6)
+                position_alpha = alpha
+                if center_motion > 0.010:
+                    position_alpha = max(
+                        position_alpha, min(0.96, 0.55 + (center_motion - 0.010) * 10.0)
+                    )
+                self._smoothed_center = self._smoothed_center + (
+                    raw_center - self._smoothed_center
+                ) * position_alpha
+
+                angle_delta = _wrap_angle(raw_angle - self._smoothed_angle)
+                rotation_motion = max(
                     abs(raw_pose.yaw_radians - self._smoothed_yaw),
                     abs(raw_pose.pitch_radians - self._smoothed_pitch),
+                    abs(angle_delta),
                 )
-                motion = max(translation_motion, angular_motion)
-                if motion > 0.010:
-                    alpha = max(
-                        alpha, min(0.96, 0.55 + (motion - 0.010) * 10.0)
+                rotation_alpha = alpha
+                if rotation_motion > 0.010:
+                    rotation_alpha = max(
+                        rotation_alpha, min(0.96, 0.55 + (rotation_motion - 0.010) * 10.0)
                     )
-                self._smoothed_eye_a = self._smoothed_eye_a + (raw_a - self._smoothed_eye_a) * alpha
-                self._smoothed_eye_b = self._smoothed_eye_b + (raw_b - self._smoothed_eye_b) * alpha
-                self._smoothed_yaw += (raw_pose.yaw_radians - self._smoothed_yaw) * alpha
-                self._smoothed_pitch += (raw_pose.pitch_radians - self._smoothed_pitch) * alpha
-                self._smoothed_depth += (raw_pose.depth_to_eye_distance - self._smoothed_depth) * alpha
+                self._smoothed_angle = _wrap_angle(
+                    self._smoothed_angle + angle_delta * rotation_alpha
+                )
+                self._smoothed_yaw += (raw_pose.yaw_radians - self._smoothed_yaw) * rotation_alpha
+                self._smoothed_pitch += (raw_pose.pitch_radians - self._smoothed_pitch) * rotation_alpha
+
+                # Scale and depth follow a slow, median-filtered track so a blink cannot
+                # briefly inflate or shrink the accessory while real distance changes still land.
+                self._remember_scale(raw_distance, raw_pose.depth_to_eye_distance)
+                stable_distance = float(np.median(self._recent_distances))
+                scale_alpha = 1.0 - math.exp(-delta / self.scale_smoothing_time_constant)
+                scale_alpha = float(np.clip(scale_alpha, 0.0, 0.5))
+                if abs(stable_distance - self._smoothed_distance) > (
+                    self._smoothed_distance * self.scale_deadband
+                ):
+                    self._smoothed_distance += (
+                        stable_distance - self._smoothed_distance
+                    ) * scale_alpha
+
+                stable_depth = float(np.median(self._recent_depths))
+                depth_alpha = 1.0 - math.exp(-delta / self.depth_smoothing_time_constant)
+                depth_alpha = float(np.clip(depth_alpha, 0.0, 0.5))
+                if abs(stable_depth - self._smoothed_depth) > (
+                    abs(self._smoothed_depth) * self.depth_deadband
+                ):
+                    self._smoothed_depth += (
+                        stable_depth - self._smoothed_depth
+                    ) * depth_alpha
 
             self._last_seen_time = now
             self._last_update_time = now
-            return OverlayPose(
-                self._smoothed_eye_a[0],
-                self._smoothed_eye_a[1],
-                self._smoothed_eye_b[0],
-                self._smoothed_eye_b[1],
-                1.0,
-                self._smoothed_yaw,
-                self._smoothed_pitch,
-                self._smoothed_depth,
-            )
+            return self._current_pose(1.0)
 
-        if self._last_seen_time is None or self._smoothed_eye_a is None or self._smoothed_eye_b is None:
+        if self._last_seen_time is None or self._smoothed_center is None:
             return None
         age = now - self._last_seen_time
         if age > self.grace_seconds:
             return None
         opacity = 1.0 - age / self.grace_seconds if self.grace_seconds > 0 else 0.0
+        return self._current_pose(float(np.clip(opacity, 0.0, 1.0)))
+
+    def _remember_scale(self, distance: float, depth: float) -> None:
+        self._recent_distances.append(distance)
+        self._recent_depths.append(depth)
+        if len(self._recent_distances) > 5:
+            del self._recent_distances[0]
+        if len(self._recent_depths) > 5:
+            del self._recent_depths[0]
+
+    def _current_pose(self, opacity: float) -> OverlayPose:
+        assert self._smoothed_center is not None
+        half_x = 0.5 * self._smoothed_distance * math.cos(self._smoothed_angle)
+        half_y = 0.5 * self._smoothed_distance * math.sin(self._smoothed_angle)
         return OverlayPose(
-            self._smoothed_eye_a[0],
-            self._smoothed_eye_a[1],
-            self._smoothed_eye_b[0],
-            self._smoothed_eye_b[1],
-            float(np.clip(opacity, 0.0, 1.0)),
+            float(self._smoothed_center[0] - half_x),
+            float(self._smoothed_center[1] - half_y),
+            float(self._smoothed_center[0] + half_x),
+            float(self._smoothed_center[1] + half_y),
+            opacity,
             self._smoothed_yaw,
             self._smoothed_pitch,
             self._smoothed_depth,
