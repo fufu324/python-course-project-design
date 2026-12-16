@@ -18,8 +18,14 @@ from PIL import Image, ImageOps, ImageTk
 from tkinter import messagebox
 
 from studio.camera import CameraError, CameraReader
-from studio.catalog import ACCESSORIES, BACKGROUNDS, get_accessory, get_background
-from studio.m1_renderer import StudioRenderer
+from studio.catalog import (
+    ACCESSORIES,
+    BACKGROUNDS,
+    AccessoryOption,
+    get_accessory,
+    get_background,
+)
+from studio.m1_renderer import StudioRenderer, capture_size_for_frame
 from studio.paths import (
     FACE_MODEL_PATH,
     HAND_MODEL_PATH,
@@ -32,12 +38,19 @@ from studio.performance import PerformanceTracker
 from studio.photos import PhotoSaveError, PhotoStore
 from studio.preview_buffer import PreviewMailbox
 from studio.rendering import AccessoryOverlayBank, BackgroundCompositor, resize_cover
-from studio.settings import AppSettings, SettingsStore, UI_SCALES, normalize_settings
+from studio.settings import (
+    AppSettings,
+    SettingsStore,
+    UI_SCALES,
+    normalize_settings,
+)
 from studio.sound import ShutterSoundPlayer
 from studio.vision import VisionProcessor
 
 WORK_WIDTH = 960
 WORK_HEIGHT = 540
+CAMERA_REQUEST_WIDTH = 1280
+CAMERA_REQUEST_HEIGHT = 720
 PREVIEW_WIDTH = 800
 PREVIEW_HEIGHT = 450
 TARGET_FPS = 15.0
@@ -833,7 +846,7 @@ class M1Application:
         cards.pack(fill=tk.X, pady=(3, 0))
         for column, option in enumerate(ACCESSORIES):
             thumbnail = self._make_accessory_thumbnail(
-                option.path,
+                option,
                 (self._s(102), self._s(46)),
             )
             card = tk.Frame(
@@ -958,16 +971,79 @@ class M1Application:
         self._thumbnails.append(photo)
         return photo
 
-    def _make_accessory_thumbnail(self, path: Path, size: tuple[int, int]) -> ImageTk.PhotoImage:
-        with Image.open(path) as source:
-            accessory = source.convert("RGBA")
-            accessory.thumbnail(
-                (max(1, size[0] - self._s(12)), max(1, size[1] - self._s(4))),
-                Image.Resampling.LANCZOS,
+    def _make_accessory_thumbnail(
+        self, option: AccessoryOption, size: tuple[int, int]
+    ) -> ImageTk.PhotoImage:
+        width, height = size
+        canvas = Image.new("RGBA", (width, height), (245, 247, 245, 255))
+        layers: list[tuple[Path, float, float, float]] = []
+        if option.decoration_path is not None:
+            layers.append(
+                (
+                    option.decoration_path,
+                    option.decoration_width_to_eye_distance,
+                    option.decoration_offset_x_eye_ratio,
+                    option.decoration_offset_y_eye_ratio,
+                )
             )
-        canvas = Image.new("RGBA", size, (245, 247, 245, 255))
-        offset = ((size[0] - accessory.width) // 2, (size[1] - accessory.height) // 2)
-        canvas.alpha_composite(accessory, offset)
+        layers.append(
+            (
+                option.path,
+                option.width_to_eye_distance,
+                option.offset_x_eye_ratio,
+                option.offset_y_eye_ratio,
+            )
+        )
+
+        bounds: list[tuple[float, float, float, float]] = []
+        for path, width_to_eye_distance, offset_x, offset_y in layers:
+            with Image.open(path) as source:
+                layer_width, layer_height = source.size
+            height_to_eye_distance = (
+                width_to_eye_distance * layer_height / layer_width
+            )
+            bounds.append(
+                (
+                    offset_x - width_to_eye_distance * 0.5,
+                    offset_y - height_to_eye_distance * 0.5,
+                    offset_x + width_to_eye_distance * 0.5,
+                    offset_y + height_to_eye_distance * 0.5,
+                )
+            )
+        min_x = min(bound[0] for bound in bounds)
+        min_y = min(bound[1] for bound in bounds)
+        max_x = max(bound[2] for bound in bounds)
+        max_y = max(bound[3] for bound in bounds)
+        padding = max(1, self._s(2))
+        pixels_per_eye_distance = max(
+            1.0,
+            min(
+                max(1, width - 2 * padding) / max(max_x - min_x, 1e-6),
+                max(1, height - 2 * padding) / max(max_y - min_y, 1e-6),
+            ),
+        )
+        eye_x = width * 0.5 - (min_x + max_x) * 0.5 * pixels_per_eye_distance
+        eye_y = height * 0.5 - (min_y + max_y) * 0.5 * pixels_per_eye_distance
+
+        for path, width_to_eye_distance, offset_x, offset_y in layers:
+            with Image.open(path) as source:
+                layer = source.convert("RGBA")
+            target_width = max(
+                1, int(round(width_to_eye_distance * pixels_per_eye_distance))
+            )
+            target_height = max(
+                1, int(round(layer.height * target_width / layer.width))
+            )
+            layer = layer.resize(
+                (target_width, target_height), Image.Resampling.LANCZOS
+            )
+            x = int(
+                round(eye_x + offset_x * pixels_per_eye_distance - target_width * 0.5)
+            )
+            y = int(
+                round(eye_y + offset_y * pixels_per_eye_distance - target_height * 0.5)
+            )
+            canvas.paste(layer, (x, y), layer)
         photo = ImageTk.PhotoImage(canvas.convert("RGB"))
         self._thumbnails.append(photo)
         return photo
@@ -1460,7 +1536,12 @@ class M1Application:
                 return
 
             self._post("status", generation, text=CAMERA_LOAD_HINT)
-            camera = CameraReader(index=0, width=WORK_WIDTH, height=WORK_HEIGHT, fps=30.0)
+            camera = CameraReader(
+                index=0,
+                width=CAMERA_REQUEST_WIDTH,
+                height=CAMERA_REQUEST_HEIGHT,
+                fps=30.0,
+            )
             if self._stop_event.is_set():
                 return
 
@@ -1528,7 +1609,20 @@ class M1Application:
                 if self._capture_event.is_set():
                     self._capture_event.clear()
                     try:
-                        saved_path = self._photo_store.save(render_output.frame)
+                        capture_width, capture_height = capture_size_for_frame(
+                            raw_frame.shape[1], raw_frame.shape[0]
+                        )
+                        capture_frame = cv2.flip(
+                            resize_cover(raw_frame, capture_width, capture_height),
+                            1,
+                        )
+                        capture_image = renderer.render_capture(
+                            capture_frame,
+                            vision_result,
+                            settings,
+                            render_output.normalized_poses,
+                        )
+                        saved_path = self._photo_store.save(capture_image)
                     except Exception as exc:
                         self._post(
                             "photo_failed",
@@ -1540,6 +1634,8 @@ class M1Application:
                             "photo_saved",
                             generation,
                             path=str(saved_path),
+                            width=int(capture_image.shape[1]),
+                            height=int(capture_image.shape[0]),
                         )
 
                 self._mailbox.publish(
@@ -1825,8 +1921,15 @@ class M1Application:
             return
         self._sync_capture_button()
         self._set_status("预览中", "ok")
+        try:
+            width = int(event.get("width", 0) or 0)
+            height = int(event.get("height", 0) or 0)
+        except (TypeError, ValueError):
+            width = 0
+            height = 0
+        resolution = f"{width}×{height}，" if width > 0 and height > 0 else ""
         self._set_hint(
-            f"照片已保存（第 {self._photo_count} 张）：{path.name}",
+            f"照片已保存（{resolution}第 {self._photo_count} 张）：{path.name}",
             timeout_ms=4500,
         )
 

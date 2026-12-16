@@ -251,92 +251,272 @@ def _mirror_x(points: list[tuple[int, int]], width: int) -> list[tuple[int, int]
     return [(width - x, y) for x, y in points]
 
 
-def _save_supersampled(image: Image.Image, path: Path) -> None:
+ACCESSORY_SIZE = (1024, 480)
+
+
+def _save_supersampled(
+    image: Image.Image,
+    path: Path,
+    size: tuple[int, int] = ACCESSORY_SIZE,
+) -> None:
     ACCESSORY_DIR.mkdir(parents=True, exist_ok=True)
-    image.resize((1024, 320), Image.Resampling.LANCZOS).save(path, optimize=True)
+    image.resize(size, Image.Resampling.LANCZOS).save(path, optimize=True)
+
+
+
+
+def _cubic_curve(
+    start: tuple[float, float],
+    control_a: tuple[float, float],
+    control_b: tuple[float, float],
+    end: tuple[float, float],
+    steps: int = 12,
+) -> list[tuple[int, int]]:
+    points: list[tuple[int, int]] = []
+    for index in range(steps + 1):
+        t = index / steps
+        inverse = 1.0 - t
+        x = (
+            inverse**3 * start[0]
+            + 3.0 * inverse**2 * t * control_a[0]
+            + 3.0 * inverse * t**2 * control_b[0]
+            + t**3 * end[0]
+        )
+        y = (
+            inverse**3 * start[1]
+            + 3.0 * inverse**2 * t * control_a[1]
+            + 3.0 * inverse * t**2 * control_b[1]
+            + t**3 * end[1]
+        )
+        point = (int(round(x)), int(round(y)))
+        if not points or points[-1] != point:
+            points.append(point)
+    return points
+
+
+def _curved_polygon(
+    segments: Iterable[
+        tuple[
+            tuple[float, float],
+            tuple[float, float],
+            tuple[float, float],
+            tuple[float, float],
+        ]
+    ],
+    *,
+    steps: int = 12,
+) -> list[tuple[int, int]]:
+    points: list[tuple[int, int]] = []
+    for start, control_a, control_b, end in segments:
+        curve = _cubic_curve(start, control_a, control_b, end, steps=steps)
+        if points and curve and points[-1] == curve[0]:
+            curve = curve[1:]
+        points.extend(curve)
+    if len(points) > 1 and points[0] == points[-1]:
+        points.pop()
+    return points
+
+
+def _rotated_ellipse_points(
+    cx: float,
+    cy: float,
+    rx: float,
+    ry: float,
+    angle_degrees: float,
+    steps: int = 28,
+) -> list[tuple[int, int]]:
+    angle = math.radians(angle_degrees)
+    cos_angle = math.cos(angle)
+    sin_angle = math.sin(angle)
+    points: list[tuple[int, int]] = []
+    for index in range(steps):
+        theta = 2.0 * math.pi * index / steps
+        local_x = rx * math.cos(theta)
+        local_y = ry * math.sin(theta)
+        x = cx + local_x * cos_angle - local_y * sin_angle
+        y = cy + local_x * sin_angle + local_y * cos_angle
+        points.append((int(round(x)), int(round(y))))
+    return points
+
+
+def _add_lens_reflection(
+    image: Image.Image,
+    lens_mask: Image.Image,
+    scale: int,
+    polygons: Iterable[tuple[Iterable[tuple[int, int]], RGBA]],
+) -> Image.Image:
+    reflection = Image.new("RGBA", image.size, (0, 0, 0, 0))
+    reflection_draw = ImageDraw.Draw(reflection)
+    for polygon, color in polygons:
+        reflection_draw.polygon(
+            [(x * scale, y * scale) for x, y in polygon],
+            fill=color,
+        )
+    reflection.putalpha(ImageChops.multiply(reflection.getchannel("A"), lens_mask))
+    return Image.alpha_composite(image, reflection)
+
+
+def make_round_glasses() -> None:
+    scale = 4
+    logical_width, logical_height = ACCESSORY_SIZE
+    width, height = logical_width * scale, logical_height * scale
+
+    def s(points: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+        return [(x * scale, y * scale) for x, y in points]
+
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    centers = ((266, 244), (758, 244))
+    radius = 190
+    frame = (24, 27, 31, 255)
+    bridge_color = (26, 29, 33, 255)
+
+    for cx, cy in centers:
+        lens_mask = Image.new("L", (width, height), 0)
+        ImageDraw.Draw(lens_mask).ellipse(
+            (
+                (cx - radius + 6) * scale,
+                (cy - radius + 6) * scale,
+                (cx + radius - 6) * scale,
+                (cy + radius - 6) * scale,
+            ),
+            fill=255,
+        )
+        lens_fill = _gradient_mask(
+            (width, height),
+            lens_mask,
+            (226, 238, 246, 20),
+            (255, 255, 255, 5),
+        )
+        image = Image.alpha_composite(image, lens_fill)
+        image = _add_lens_reflection(
+            image,
+            lens_mask,
+            scale,
+            (
+                (
+                    [
+                        (cx - 116, cy - 154),
+                        (cx - 66, cy - 154),
+                        (cx - 130, cy + 154),
+                        (cx - 180, cy + 154),
+                    ],
+                    (255, 255, 255, 22),
+                ),
+                (
+                    [
+                        (cx - 36, cy - 154),
+                        (cx - 14, cy - 154),
+                        (cx - 78, cy + 154),
+                        (cx - 100, cy + 154),
+                    ],
+                    (255, 255, 255, 10),
+                ),
+            ),
+        )
+
+    draw = ImageDraw.Draw(image)
+    for cx, cy in centers:
+        draw.ellipse(
+            (
+                (cx - radius) * scale,
+                (cy - radius) * scale,
+                (cx + radius) * scale,
+                (cy + radius) * scale,
+            ),
+            outline=frame,
+            width=14 * scale,
+        )
+        inset = 4
+        draw.arc(
+            (
+                (cx - radius + inset) * scale,
+                (cy - radius + inset) * scale,
+                (cx + radius - inset) * scale,
+                (cy + radius - inset) * scale,
+            ),
+            start=198,
+            end=256,
+            fill=(113, 120, 126, 155),
+            width=3 * scale,
+        )
+        draw.arc(
+            (
+                (cx - radius + inset) * scale,
+                (cy - radius + inset) * scale,
+                (cx + radius - inset) * scale,
+                (cy + radius - inset) * scale,
+            ),
+            start=18,
+            end=62,
+            fill=(74, 80, 85, 92),
+            width=2 * scale,
+        )
+
+    bridge = _quadratic_curve((451, 224), (512, 194), (573, 224), 32)
+    draw.line(s(bridge), fill=bridge_color, width=14 * scale, joint="curve")
+    for points in (
+        [(82, 239), (50, 237), (12, 226)],
+        [(942, 239), (974, 237), (1012, 226)],
+    ):
+        draw.line(s(points[:2]), fill=frame, width=12 * scale, joint="curve")
+        draw.line(s(points[1:]), fill=frame, width=8 * scale, joint="curve")
+
+    for cx, cy in ((82, 239), (942, 239)):
+        draw.ellipse(
+            (
+                (cx - 5) * scale,
+                (cy - 5) * scale,
+                (cx + 5) * scale,
+                (cy + 5) * scale,
+            ),
+            fill=(126, 132, 135, 230),
+        )
+        draw.ellipse(
+            (
+                (cx - 2) * scale,
+                (cy - 2) * scale,
+                (cx + 2) * scale,
+                (cy + 2) * scale,
+            ),
+            fill=(47, 51, 55, 240),
+        )
+
+    pad_outline = (170, 170, 160, 185)
+    pad_fill = (225, 221, 204, 76)
+    for cable, pad_cx, pad_angle in (
+        ([(465, 222), (461, 242), (459, 258)], 459, -8.0),
+        ([(559, 222), (563, 242), (565, 258)], 565, 8.0),
+    ):
+        draw.line(s(cable), fill=(154, 156, 150, 175), width=3 * scale, joint="curve")
+        pad = _rotated_ellipse_points(pad_cx, 274, 8, 17, pad_angle)
+        draw.polygon(s(pad), fill=pad_fill)
+        draw.line(s(pad + [pad[0]]), fill=pad_outline, width=2 * scale, joint="curve")
+
+    _save_supersampled(image, ACCESSORY_DIR / "round_glasses.png")
 
 
 def make_sunglasses() -> None:
     scale = 4
-    width, height = 1024 * scale, 320 * scale
+    logical_width, logical_height = ACCESSORY_SIZE
+    width, height = logical_width * scale, logical_height * scale
 
     def s(points: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
         return [(x * scale, y * scale) for x, y in points]
 
-    left_lens = [(78, 98), (132, 78), (406, 78), (452, 104), (438, 206), (398, 262), (160, 262), (112, 222)]
-    right_lens = _mirror_x(left_lens, 1024)
-    image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-
-    for lens in (left_lens, right_lens):
-        mask = Image.new("L", (width, height), 0)
-        mask_draw = ImageDraw.Draw(mask)
-        mask_draw.polygon(s(lens), fill=255)
-        lens_fill = _gradient_mask(
-            (width, height),
-            mask,
-            (55, 38, 30, 205),
-            (172, 112, 62, 138),
+    left_lens = _curved_polygon(
+        (
+            ((96, 177), (96, 156), (118, 146), (150, 146)),
+            ((150, 146), (238, 143), (330, 143), (405, 145)),
+            ((405, 145), (430, 145), (447, 155), (449, 180)),
+            ((449, 180), (447, 235), (441, 292), (432, 320)),
+            ((432, 320), (428, 342), (414, 357), (389, 357)),
+            ((389, 357), (335, 356), (240, 356), (186, 357)),
+            ((186, 357), (163, 357), (147, 347), (133, 329)),
+            ((133, 329), (119, 309), (108, 268), (101, 235)),
+            ((101, 235), (96, 214), (96, 194), (96, 177)),
         )
-        image = Image.alpha_composite(image, lens_fill)
-
-    draw = ImageDraw.Draw(image)
-    frame = (21, 24, 25, 250)
-    for lens in (left_lens, right_lens):
-        _line_polygon(draw, s(lens), frame, 44)
-        # Thicker brow line gives the frame a classic wayfarer silhouette.
-        draw.line(s([(112, 94), (420, 90)]), fill=(17, 20, 21, 255), width=54)
-        if lens is right_lens:
-            draw.line(s([(604, 90), (912, 94)]), fill=(17, 20, 21, 255), width=54)
-
-    # Bridge and temple arms.
-    bridge = _quadratic_curve((448, 122), (512, 74), (576, 122), 28)
-    draw.line(s(bridge), fill=frame, width=42, joint="curve")
-    draw.line(s([(112, 112), (24, 102)]), fill=frame, width=36)
-    draw.line(s([(912, 112), (1000, 102)]), fill=frame, width=36)
-    for cx, cy in ((109, 111), (915, 111)):
-        draw.ellipse(
-            (cx * scale - 20, cy * scale - 20, cx * scale + 20, cy * scale + 20),
-            fill=(157, 144, 118, 230),
-        )
-
-    # Lens reflections are alpha-composited so the background still shows through.
-    reflection = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    reflection_draw = ImageDraw.Draw(reflection)
-    for lens in (left_lens, right_lens):
-        lens_mask = Image.new("L", (width, height), 0)
-        ImageDraw.Draw(lens_mask).polygon(s(lens), fill=255)
-        local = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-        local_draw = ImageDraw.Draw(local)
-        x1 = min(p[0] for p in lens)
-        x2 = max(p[0] for p in lens)
-        y1 = min(p[1] for p in lens)
-        y2 = max(p[1] for p in lens)
-        local_draw.polygon(
-            s(
-                [
-                    (x1 + (x2 - x1) * 0.17, y1 + 8),
-                    (x1 + (x2 - x1) * 0.34, y1 + 9),
-                    (x1 + (x2 - x1) * 0.25, y2 - 10),
-                    (x1 + (x2 - x1) * 0.10, y2 - 26),
-                ]
-            ),
-            fill=(255, 255, 255, 24),
-        )
-        local.putalpha(ImageChops.multiply(local.getchannel("A"), lens_mask))
-        reflection = Image.alpha_composite(reflection, local)
-    image = Image.alpha_composite(image, reflection)
-    _save_supersampled(image, ACCESSORY_DIR / "sun_glasses.png")
-
-
-def make_cat_eye_glasses() -> None:
-    scale = 4
-    width, height = 1024 * scale, 320 * scale
-
-    def s(points: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
-        return [(x * scale, y * scale) for x, y in points]
-
-    left_lens = [(70, 78), (166, 82), (402, 100), (446, 120), (430, 208), (392, 252), (154, 258), (100, 214)]
-    right_lens = _mirror_x(left_lens, 1024)
+    )
+    right_lens = _mirror_x(left_lens, logical_width)
     image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
 
     for lens in (left_lens, right_lens):
@@ -345,59 +525,250 @@ def make_cat_eye_glasses() -> None:
         lens_fill = _gradient_mask(
             (width, height),
             mask,
-            (112, 61, 82, 128),
-            (249, 184, 174, 70),
+            (35, 27, 25, 220),
+            (150, 102, 68, 126),
         )
         image = Image.alpha_composite(image, lens_fill)
+        x1 = min(point[0] for point in lens)
+        x2 = max(point[0] for point in lens)
+        y1 = min(point[1] for point in lens)
+        y2 = max(point[1] for point in lens)
+        image = _add_lens_reflection(
+            image,
+            mask,
+            scale,
+            (
+                (
+                    [
+                        (x1 + (x2 - x1) * 0.12, y1),
+                        (x1 + (x2 - x1) * 0.31, y1),
+                        (x1 + (x2 - x1) * 0.14, y2),
+                        (x1 - 6, y2),
+                    ],
+                    (255, 250, 241, 24),
+                ),
+                (
+                    [
+                        (x1 + (x2 - x1) * 0.37, y1),
+                        (x1 + (x2 - x1) * 0.45, y1),
+                        (x1 + (x2 - x1) * 0.28, y2),
+                        (x1 + (x2 - x1) * 0.20, y2),
+                    ],
+                    (255, 244, 229, 10),
+                ),
+            ),
+        )
 
     draw = ImageDraw.Draw(image)
-    frame = (164, 96, 84, 250)
+    frame = (20, 23, 25, 255)
     for lens in (left_lens, right_lens):
-        _line_polygon(draw, s(lens), frame, 34)
-        # Upper wing line and inner glint.
-        outer_x = lens[0][0]
-        inner_x = lens[2][0]
-        draw.line(
-            s([(outer_x + 8, 83), (inner_x, 98)]),
-            fill=(245, 205, 183, 190),
-            width=10,
-        )
+        _line_polygon(draw, s(lens), frame, 26 * scale)
 
-    bridge_points = _quadratic_curve((446, 124), (512, 88), (578, 124), 26)
-    draw.line(s(bridge_points), fill=frame, width=32, joint="curve")
-    draw.line(s([(74, 82), (24, 96)]), fill=frame, width=28)
-    draw.line(s([(950, 82), (1000, 96)]), fill=frame, width=28)
-    for cx, cy in ((105, 111), (919, 111)):
+
+    brow_left = _quadratic_curve((118, 155), (268, 140), (423, 151), 24)
+    brow_right = _mirror_x(brow_left, logical_width)
+    draw.line(s(brow_left), fill=(14, 17, 19, 255), width=9 * scale, joint="curve")
+    draw.line(s(brow_right), fill=(14, 17, 19, 255), width=9 * scale, joint="curve")
+    highlight = _quadratic_curve((128, 149), (270, 136), (415, 146), 24)
+    draw.line(s(highlight), fill=(78, 79, 75, 92), width=3 * scale, joint="curve")
+    draw.line(s(_mirror_x(highlight, logical_width)), fill=(78, 79, 75, 92), width=3 * scale, joint="curve")
+
+    bridge = _quadratic_curve((447, 204), (512, 171), (577, 204), 30)
+    draw.line(s(bridge), fill=frame, width=24 * scale, joint="curve")
+    for points in (
+        [(102, 180), (58, 174), (12, 163)],
+        [(922, 180), (966, 174), (1012, 163)],
+    ):
+        draw.line(s(points), fill=frame, width=14 * scale, joint="curve")
+
+    for cx, cy in ((120, 174), (904, 174)):
         draw.ellipse(
-            (cx * scale - 11, cy * scale - 11, cx * scale + 11, cy * scale + 11),
-            fill=(232, 178, 151, 235),
+            (
+                (cx - 7) * scale,
+                (cy - 7) * scale,
+                (cx + 7) * scale,
+                (cy + 7) * scale,
+            ),
+            fill=(170, 157, 130, 235),
+        )
+        draw.ellipse(
+            (
+                (cx - 2) * scale,
+                (cy - 2) * scale,
+                (cx + 2) * scale,
+                (cy + 2) * scale,
+            ),
+            fill=(91, 83, 68, 240),
         )
 
-    highlight = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    highlight_draw = ImageDraw.Draw(highlight)
-    for lens in (left_lens, right_lens):
-        lens_mask = Image.new("L", (width, height), 0)
-        ImageDraw.Draw(lens_mask).polygon(s(lens), fill=255)
-        local = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-        local_draw = ImageDraw.Draw(local)
-        x1 = min(p[0] for p in lens)
-        x2 = max(p[0] for p in lens)
-        y1 = min(p[1] for p in lens)
-        y2 = max(p[1] for p in lens)
-        local_draw.polygon(
-            s(
-                [
-                    (x1 + (x2 - x1) * 0.17, y1 + 17),
-                    (x1 + (x2 - x1) * 0.31, y1 + 17),
-                    (x1 + (x2 - x1) * 0.23, y2 - 20),
-                    (x1 + (x2 - x1) * 0.12, y2 - 30),
-                ]
-            ),
-            fill=(255, 255, 255, 24),
+    _save_supersampled(image, ACCESSORY_DIR / "sun_glasses.png")
+
+
+def make_cat_eye_glasses() -> None:
+    scale = 4
+    logical_width, logical_height = ACCESSORY_SIZE
+    width, height = logical_width * scale, logical_height * scale
+
+    def s(points: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+        return [(x * scale, y * scale) for x, y in points]
+
+    def mirror(points: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+        return [(logical_width - x, y) for x, y in points]
+
+    outer_left = _curved_polygon(
+        (
+            ((62, 153), (86, 135), (132, 130), (186, 134)),
+            ((186, 134), (274, 140), (367, 148), (436, 164)),
+            ((436, 164), (459, 168), (471, 185), (467, 214)),
+            ((467, 214), (461, 267), (453, 321), (436, 348)),
+            ((436, 348), (426, 365), (402, 374), (367, 374)),
+            ((367, 374), (292, 374), (212, 374), (146, 368)),
+            ((146, 368), (114, 364), (92, 344), (81, 309)),
+            ((81, 309), (68, 267), (58, 218), (58, 182)),
+            ((58, 182), (58, 167), (59, 158), (62, 153)),
         )
-        local.putalpha(ImageChops.multiply(local.getchannel("A"), lens_mask))
-        highlight = Image.alpha_composite(highlight, local)
-    image = Image.alpha_composite(image, highlight)
+    )
+    inner_left = _curved_polygon(
+        (
+            ((85, 174), (103, 160), (138, 157), (184, 161)),
+            ((184, 161), (270, 166), (356, 174), (419, 188)),
+            ((419, 188), (436, 191), (445, 205), (442, 226)),
+            ((442, 226), (437, 272), (430, 314), (416, 337)),
+            ((416, 337), (408, 352), (391, 356), (364, 356)),
+            ((364, 356), (294, 356), (220, 356), (160, 351)),
+            ((160, 351), (135, 349), (116, 332), (105, 301)),
+            ((105, 301), (93, 263), (85, 223), (84, 194)),
+            ((84, 194), (84, 181), (84, 176), (85, 174)),
+        )
+    )
+    outer_right = mirror(outer_left)
+    inner_right = mirror(inner_left)
+    lens_pairs = ((outer_left, inner_left), (outer_right, inner_right))
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+
+    reflection_shapes = (
+        (
+            [(118, 159), (164, 162), (110, 362), (64, 346)],
+            (255, 249, 235, 20),
+        ),
+        (
+            [(184, 165), (208, 169), (146, 367), (119, 364)],
+            (255, 255, 255, 10),
+        ),
+    )
+
+    for outer, side in ((outer_left, "left"), (outer_right, "right")):
+        lens_mask = Image.new("L", (width, height), 0)
+        ImageDraw.Draw(lens_mask).polygon(s(outer), fill=255)
+        lens_fill = _gradient_mask(
+            (width, height),
+            lens_mask,
+            (143, 91, 48, 74),
+            (238, 192, 127, 36),
+        )
+        image = Image.alpha_composite(image, lens_fill)
+        reflections = []
+        for polygon, color in reflection_shapes:
+            reflected = polygon if side == "left" else mirror(polygon)
+            reflections.append((reflected, color))
+        image = _add_lens_reflection(image, lens_mask, scale, reflections)
+
+    frame_mask = Image.new("L", (width, height), 0)
+    mask_draw = ImageDraw.Draw(frame_mask)
+    for outer in (outer_left, outer_right):
+        mask_draw.polygon(s(outer), fill=255)
+    for inner in (inner_left, inner_right):
+        mask_draw.polygon(s(inner), fill=0)
+    bridge = _quadratic_curve((452, 207), (512, 174), (572, 207), 32)
+    mask_draw.line(s(bridge), fill=255, width=27 * scale, joint="curve")
+    texture = _tortoise_texture((width, height), scale)
+    image = Image.alpha_composite(image, _masked_layer(texture, frame_mask))
+
+    draw = ImageDraw.Draw(image)
+    for outer, inner in lens_pairs:
+        draw.line(s(outer + [outer[0]]), fill=(25, 16, 12, 228), width=3 * scale, joint="curve")
+        draw.line(s(inner + [inner[0]]), fill=(38, 23, 16, 190), width=2 * scale, joint="curve")
+
+    top_left = _curved_polygon(
+        (
+            ((77, 158), (88, 148), (112, 141), (148, 140)),
+            ((148, 140), (230, 141), (336, 151), (444, 173)),
+        ),
+        steps=18,
+    )
+    draw.line(s(top_left), fill=(255, 214, 142, 108), width=3 * scale, joint="curve")
+    draw.line(s(mirror(top_left)), fill=(255, 214, 142, 108), width=3 * scale, joint="curve")
+    brow_left = _quadratic_curve((86, 147), (260, 133), (448, 168), 28)
+    draw.line(s(brow_left), fill=(16, 11, 9, 104), width=5 * scale, joint="curve")
+    draw.line(s(mirror(brow_left)), fill=(16, 11, 9, 104), width=5 * scale, joint="curve")
+
+    gold = (190, 143, 62, 248)
+    gold_edge = (81, 54, 24, 255)
+    gold_light = (255, 221, 149, 210)
+    for cx in (60, logical_width - 60):
+        draw.rounded_rectangle(
+            (
+                (cx - 12) * scale,
+                171 * scale,
+                (cx + 12) * scale,
+                194 * scale,
+            ),
+            radius=3 * scale,
+            fill=gold,
+            outline=gold_edge,
+            width=2 * scale,
+        )
+        draw.ellipse(
+            (
+                (cx - 3) * scale,
+                180 * scale,
+                (cx + 3) * scale,
+                186 * scale,
+            ),
+            fill=(76, 49, 25, 255),
+        )
+
+    for stub, highlight in (
+        ([(47, 183), (29, 179), (17, 176)], [(45, 180), (29, 176), (19, 173)]),
+        ([(977, 183), (995, 179), (1007, 176)], [(979, 180), (995, 176), (1005, 173)]),
+    ):
+        draw.line(s(stub), fill=gold_edge, width=10 * scale, joint="curve")
+        draw.line(s(stub), fill=gold, width=7 * scale, joint="curve")
+        draw.line(s(highlight), fill=gold_light, width=2 * scale, joint="curve")
+
+    for cx, cy in ((452, 207), (572, 207)):
+        draw.ellipse(
+            (
+                (cx - 6) * scale,
+                (cy - 6) * scale,
+                (cx + 6) * scale,
+                (cy + 6) * scale,
+            ),
+            fill=gold,
+            outline=gold_edge,
+            width=2 * scale,
+        )
+        draw.ellipse(
+            (
+                (cx - 2) * scale,
+                (cy - 2) * scale,
+                (cx + 2) * scale,
+                (cy + 2) * scale,
+            ),
+            fill=(74, 47, 23, 255),
+        )
+
+    pad_outline = (150, 110, 59, 185)
+    pad_fill = (248, 225, 184, 82)
+    for cable, pad_cx, pad_angle in (
+        ([(465, 214), (461, 239), (459, 258)], 459, -9.0),
+        ([(559, 214), (563, 239), (565, 258)], 565, 9.0),
+    ):
+        draw.line(s(cable), fill=(121, 87, 43, 175), width=3 * scale, joint="curve")
+        pad = _rotated_ellipse_points(pad_cx, 278, 9, 19, pad_angle)
+        draw.polygon(s(pad), fill=pad_fill)
+        draw.line(s(pad + [pad[0]]), fill=pad_outline, width=2 * scale, joint="curve")
+
     _save_supersampled(image, ACCESSORY_DIR / "cat_eye_glasses.png")
 
 
@@ -437,14 +808,305 @@ def make_shutter_sound() -> None:
 def main() -> None:
     make_sunset_coast()
     make_garden_cafe()
+    make_round_glasses()
     make_sunglasses()
     make_cat_eye_glasses()
+    make_cat_face_stickers()
     make_shutter_sound()
     for name in ("sunset_coast.png", "garden_cafe.png"):
         print(f"Generated {BACKGROUND_DIR / name}")
-    for name in ("sun_glasses.png", "cat_eye_glasses.png"):
+    for name in ("round_glasses.png", "sun_glasses.png", "cat_eye_glasses.png"):
         print(f"Generated {ACCESSORY_DIR / name}")
+    print(f"Generated {ACCESSORY_DIR / 'cat_face_stickers.png'}")
     print(f"Generated {SOUND_DIR / 'shutter.wav'}")
+
+
+def _tortoise_texture(
+    size: tuple[int, int],
+    scale: int,
+    *,
+    seed: int = 20261216,
+) -> Image.Image:
+    """Create an original amber, espresso, and honey tortoiseshell texture."""
+    width, height = size
+    texture = Image.new("RGBA", size, (37, 22, 15, 255))
+    draw = ImageDraw.Draw(texture)
+    rng = random.Random(seed)
+    palette = (
+        (120, 69, 28, 225),
+        (165, 102, 42, 220),
+        (78, 43, 24, 210),
+        (193, 132, 60, 205),
+        (24, 16, 13, 235),
+        (145, 86, 35, 215),
+    )
+    logical_width = width / scale
+    logical_height = height / scale
+    for _ in range(115):
+        cx = rng.uniform(-30.0, logical_width + 30.0)
+        cy = rng.uniform(-20.0, logical_height + 20.0)
+        rx = rng.uniform(13.0, 43.0)
+        ry = rng.uniform(7.0, 24.0)
+        angle = rng.uniform(0.0, math.pi)
+        points = []
+        for index in range(14):
+            theta = 2.0 * math.pi * index / 14
+            wobble = 1.0 + 0.16 * math.sin(theta * 3.0 + cx * 0.03)
+            local_x = math.cos(theta) * rx * wobble
+            local_y = math.sin(theta) * ry * wobble
+            x = cx + local_x * math.cos(angle) - local_y * math.sin(angle)
+            y = cy + local_x * math.sin(angle) + local_y * math.cos(angle)
+            points.append((int(round(x * scale)), int(round(y * scale))))
+        draw.polygon(points, fill=rng.choice(palette))
+
+    for _ in range(34):
+        cx = rng.uniform(0.0, logical_width)
+        cy = rng.uniform(0.0, logical_height)
+        angle = rng.uniform(0.0, math.pi)
+        length = rng.uniform(10.0, 34.0)
+        dx = math.cos(angle) * length * scale
+        dy = math.sin(angle) * length * scale
+        draw.line(
+            (
+                int(cx * scale - dx * 0.5),
+                int(cy * scale - dy * 0.5),
+                int(cx * scale + dx * 0.5),
+                int(cy * scale + dy * 0.5),
+            ),
+            fill=(22, 15, 12, 175),
+            width=max(1, int(round(3.0 * scale))),
+        )
+    return texture.filter(ImageFilter.GaussianBlur(1.5 * scale))
+
+
+def _masked_layer(
+    texture: Image.Image,
+    mask: Image.Image,
+) -> Image.Image:
+    layer = texture.copy()
+    layer.putalpha(ImageChops.multiply(texture.getchannel("A"), mask))
+    return layer
+
+
+def _draw_tapered_stroke(
+    draw: ImageDraw.ImageDraw,
+    points: list[tuple[int, int]],
+    start_width: float,
+    end_width: float,
+    fill: RGBA,
+) -> None:
+    if len(points) < 2:
+        return
+    total = len(points) - 1
+    for index, (x, y) in enumerate(points):
+        progress = index / total
+        width = max(1.0, start_width + (end_width - start_width) * progress)
+        radius = max(1, int(round(width * 0.5)))
+        draw.ellipse((x - radius, y - radius, x + radius, y + radius), fill=fill)
+    for index in range(total):
+        progress = (index + 0.5) / total
+        width = max(1.0, start_width + (end_width - start_width) * progress)
+        draw.line(
+            (points[index], points[index + 1]),
+            fill=fill,
+            width=max(1, int(round(width))),
+        )
+
+
+
+
+CAT_STICKER_SIZE = (1400, 1440)
+
+
+def make_cat_face_stickers() -> None:
+    """Generate layered hand-drawn cat ears, contour, whiskers, nose, and blush."""
+    scale = 2
+    logical_width, logical_height = CAT_STICKER_SIZE
+    width, height = logical_width * scale, logical_height * scale
+
+    def s(points: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+        return [(x * scale, y * scale) for x, y in points]
+
+    def mirror(points: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+        return [(logical_width - x, y) for x, y in points]
+
+    def curve(
+        segments: Iterable[
+            tuple[
+                tuple[float, float],
+                tuple[float, float],
+                tuple[float, float],
+                tuple[float, float],
+            ]
+        ],
+        steps: int = 22,
+    ) -> list[tuple[int, int]]:
+        points: list[tuple[int, int]] = []
+        for start, control_a, control_b, end in segments:
+            segment = _cubic_curve(start, control_a, control_b, end, steps=steps)
+            if points and segment and points[-1] == segment[0]:
+                segment = segment[1:]
+            points.extend(segment)
+        return points
+
+    left_ear = curve(
+        (
+            ((258, 432), (284, 334), (344, 236), (404, 182)),
+            ((404, 182), (420, 164), (444, 170), (454, 196)),
+            ((454, 196), (474, 252), (488, 300), (500, 326)),
+            ((500, 326), (536, 324), (566, 320), (590, 316)),
+        )
+    )
+    forehead = curve(
+        (((590, 316), (632, 270), (768, 270), (810, 316)),)
+    )
+    face_half = curve(
+        (
+            ((198, 444), (126, 572), (48, 736), (54, 888)),
+            ((54, 888), (60, 1044), (154, 1194), (306, 1282)),
+            ((306, 1282), (426, 1348), (562, 1370), (700, 1370)),
+        )
+    )
+    inner_ear = curve(
+        (
+            ((338, 384), (354, 324), (382, 256), (406, 214)),
+            ((406, 214), (418, 198), (436, 202), (443, 218)),
+            ((443, 218), (452, 262), (460, 300), (470, 326)),
+            ((470, 326), (424, 344), (380, 366), (338, 384)),
+        )
+    )
+
+    left_whiskers = (
+        curve((((362, 790), (284, 776), (194, 774), (106, 790)),)),
+        curve((((370, 862), (290, 850), (194, 848), (98, 862)),)),
+        curve((((356, 934), (286, 908), (204, 894), (112, 902)),)),
+    )
+    # Each stroke stores its cream core and wider cocoa underlay widths.
+    strokes: list[tuple[list[tuple[int, int]], float, float, float, float]] = [
+        (left_ear, 12, 12, 20, 20),
+        (mirror(left_ear), 12, 12, 20, 20),
+        (forehead, 10, 10, 17, 17),
+        (face_half, 12, 12, 20, 20),
+        (mirror(face_half), 12, 12, 20, 20),
+    ]
+    for whisker in left_whiskers:
+        strokes.append((whisker, 8, 3, 14, 7))
+        strokes.append((mirror(whisker), 8, 3, 14, 7))
+
+    nose = _curved_polygon(
+        (
+            ((631, 868), (662, 842), (738, 842), (769, 868)),
+            ((769, 868), (778, 898), (748, 932), (700, 956)),
+            ((700, 956), (652, 932), (622, 898), (631, 868)),
+        ),
+        steps=20,
+    )
+    nose_outer = [
+        (
+            int(round(700 + (x - 700) * 1.14)),
+            int(round(898 + (y - 898) * 1.13)),
+        )
+        for x, y in nose
+    ]
+
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    blush = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    blush_draw = ImageDraw.Draw(blush)
+    for cx in (416, logical_width - 416):
+        blush_draw.ellipse(
+            (
+                (cx - 120) * scale,
+                824 * scale,
+                (cx + 120) * scale,
+                944 * scale,
+            ),
+            fill=(255, 116, 126, 96),
+        )
+    blush = blush.filter(ImageFilter.GaussianBlur(25 * scale))
+    image = Image.alpha_composite(image, blush)
+    blush_core = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    blush_core_draw = ImageDraw.Draw(blush_core)
+    for cx in (416, logical_width - 416):
+        blush_core_draw.ellipse(
+            (
+                (cx - 64) * scale,
+                858 * scale,
+                (cx + 64) * scale,
+                912 * scale,
+            ),
+            fill=(255, 134, 136, 54),
+        )
+    blush_core = blush_core.filter(ImageFilter.GaussianBlur(12 * scale))
+    image = Image.alpha_composite(image, blush_core)
+
+    ear_fill = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    ear_fill_draw = ImageDraw.Draw(ear_fill)
+    for ear in (inner_ear, mirror(inner_ear)):
+        ear_fill_draw.polygon(s(ear), fill=(244, 166, 148, 66))
+    ear_fill = ear_fill.filter(ImageFilter.GaussianBlur(2 * scale))
+    image = Image.alpha_composite(image, ear_fill)
+
+    shadow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    shadow_draw = ImageDraw.Draw(shadow)
+    for points, _core_start, _core_end, under_start, under_end in strokes:
+        shifted = [(x + 3, y + 4) for x, y in points]
+        _draw_tapered_stroke(
+            shadow_draw,
+            s(shifted),
+            under_start * scale,
+            under_end * scale,
+            (56, 37, 28, 58),
+        )
+    shifted_nose = [(x + 3, y + 4) for x, y in nose_outer]
+    shadow_draw.polygon(s(shifted_nose), fill=(56, 37, 28, 58))
+    shadow = shadow.filter(ImageFilter.GaussianBlur(4 * scale))
+    image = Image.alpha_composite(image, shadow)
+
+    underlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    underlay_draw = ImageDraw.Draw(underlay)
+    for points, _core_start, _core_end, under_start, under_end in strokes:
+        _draw_tapered_stroke(
+            underlay_draw,
+            s(points),
+            under_start * scale,
+            under_end * scale,
+            (70, 42, 28, 210),
+        )
+    underlay_draw.polygon(s(nose_outer), fill=(70, 42, 28, 214))
+    image = Image.alpha_composite(image, underlay)
+
+    marks = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    marks_draw = ImageDraw.Draw(marks)
+    for points, core_start, core_end, _under_start, _under_end in strokes:
+        _draw_tapered_stroke(
+            marks_draw,
+            s(points),
+            core_start * scale,
+            core_end * scale,
+            (255, 246, 228, 238),
+        )
+    marks_draw.polygon(s(nose), fill=(244, 158, 148, 238))
+    image = Image.alpha_composite(image, marks)
+
+    highlight = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    highlight_draw = ImageDraw.Draw(highlight)
+    highlight_draw.ellipse(
+        (
+            674 * scale,
+            866 * scale,
+            700 * scale,
+            882 * scale,
+        ),
+        fill=(255, 232, 216, 170),
+    )
+    highlight = highlight.filter(ImageFilter.GaussianBlur(2 * scale))
+    image = Image.alpha_composite(image, highlight)
+
+    _save_supersampled(
+        image,
+        ACCESSORY_DIR / "cat_face_stickers.png",
+        CAT_STICKER_SIZE,
+    )
 
 
 if __name__ == "__main__":

@@ -4,11 +4,16 @@ import unittest
 
 import numpy as np
 
+from studio.catalog import get_accessory
 from studio.camera import CameraError
 from studio.m1_app import describe_failure
-from studio.m1_renderer import StudioRenderer
+from studio.m1_renderer import StudioRenderer, capture_size_for_frame
 from studio.photos import PhotoSaveError
-from studio.rendering import BackgroundCompositor, OverlayPose
+from studio.rendering import (
+    AccessoryOverlayBank,
+    BackgroundCompositor,
+    OverlayPose,
+)
 from studio.settings import AppSettings
 from studio.vision import DetectedFace, VisionResult
 
@@ -18,6 +23,9 @@ class StubOverlayBank:
         self.reset_calls = 0
         self.seen_face_counts: list[int] = []
         self.draw_calls = 0
+        self.update_calls = 0
+        self.last_draw_shape: tuple[int, ...] | None = None
+        self.last_draw_poses: tuple[OverlayPose, ...] = ()
         self.poses: tuple[OverlayPose, ...] = (
             OverlayPose(0.3, 0.4, 0.5, 0.4),
         )
@@ -26,11 +34,14 @@ class StubOverlayBank:
         self.reset_calls += 1
 
     def update(self, faces, _now):
+        self.update_calls += 1
         self.seen_face_counts.append(len(faces))
         return self.poses
 
-    def draw(self, frame_bgr, _poses):
+    def draw(self, frame_bgr, poses):
         self.draw_calls += 1
+        self.last_draw_shape = frame_bgr.shape
+        self.last_draw_poses = tuple(poses)
         return frame_bgr
 
 
@@ -137,6 +148,186 @@ class RendererSelectionTests(unittest.TestCase):
                 AppSettings(background_id="a", accessory_id="missing"),
                 now=1.0,
             )
+
+
+    def test_ar_toggle_hides_frame_and_cat_stickers_together(self) -> None:
+        width, height = 640, 360
+        frame = np.full((height, width, 3), (180, 200, 220), dtype=np.uint8)
+        compositor = BackgroundCompositor(
+            np.zeros((height, width, 3), dtype=np.uint8), width, height
+        )
+        option = get_accessory("cat_eye")
+        bank = AccessoryOverlayBank(
+            option.path,
+            max_wearers=2,
+            overlay_options=option.overlay_options(),
+        )
+        renderer = StudioRenderer(
+            {"bg": compositor}, {"cat": bank}, width=width, height=height
+        )
+        landmarks = np.zeros((478, 3), dtype=np.float32)
+        for index in (33, 133):
+            landmarks[index, :2] = (0.375, 0.47)
+        for index in (362, 263):
+            landmarks[index, :2] = (0.50, 0.47)
+        face = DetectedFace(landmarks, None, (320.0, 180.0))
+        vision = VisionResult(
+            landmarks=landmarks,
+            selfie_mask=np.zeros((height, width), dtype=np.float32),
+            faces=(face,),
+        )
+        base = dict(
+            background_mode="original",
+            background_id="bg",
+            accessory_id="cat",
+        )
+
+        enabled = renderer.render(
+            frame, vision, AppSettings(**base, glasses_enabled=True), now=1.0
+        )
+        changed = np.any(enabled.frame != frame, axis=2)
+        self.assertGreater(int(changed[80:140].sum()), 100)
+        self.assertGreater(int(changed[145:205].sum()), 100)
+
+        disabled = renderer.render(
+            frame, vision, AppSettings(**base, glasses_enabled=False), now=1.1
+        )
+        np.testing.assert_array_equal(disabled.frame, frame)
+        self.assertEqual(disabled.glasses_pose_count, 0)
+
+    def test_capture_uses_target_resolution_and_reuses_preview_poses(self) -> None:
+        settings = AppSettings(
+            background_id="a",
+            accessory_id="glasses",
+            glasses_enabled=True,
+        )
+        preview = self.renderer.render(self.frame, self.vision, settings, now=1.0)
+        capture_frame = np.full((40, 64, 3), (7, 8, 9), dtype=np.uint8)
+        update_calls = self.bank.update_calls
+
+        captured = self.renderer.render_capture(
+            capture_frame, self.vision, settings, preview.normalized_poses
+        )
+
+        self.assertEqual(captured.shape, (40, 64, 3))
+        self.assertEqual(self.bank.update_calls, update_calls)
+        self.assertEqual(self.bank.last_draw_shape, (40, 64, 3))
+        self.assertEqual(len(self.bank.last_draw_poses), 1)
+        self.assertAlmostEqual(self.bank.last_draw_poses[0].eye_a_x, 0.3 * 64)
+        self.assertAlmostEqual(self.bank.last_draw_poses[0].eye_a_y, 0.4 * 40)
+        self.assertAlmostEqual(self.bank.last_draw_poses[0].eye_b_x, 0.5 * 64)
+
+
+class CaptureSizeTests(unittest.TestCase):
+    def test_uses_camera_resolution_and_center_crops_to_16_9(self) -> None:
+        cases = {
+            (1280, 720): (1280, 720),
+            (1920, 1080): (1920, 1080),
+            (1280, 960): (1280, 720),
+            (1920, 1200): (1920, 1080),
+            (1024, 768): (1024, 576),
+            (1366, 768): (1365, 768),
+            (640, 480): (960, 540),
+            (800, 450): (960, 540),
+            (100, 600): (960, 540),
+            (4000, 100): (960, 540),
+        }
+        for source, expected in cases.items():
+            with self.subTest(source=source):
+                size = capture_size_for_frame(*source)
+                self.assertEqual(size, expected)
+                self.assertGreaterEqual(size[0], 960)
+                self.assertGreaterEqual(size[1], 540)
+
+    def test_invalid_capture_dimensions_are_rejected(self) -> None:
+        for source in ((0, 720), (1280, 0), (-1, 720)):
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                capture_size_for_frame(*source)
+
+
+class RenderCaptureTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.work_width = 8
+        self.work_height = 4
+        self.replacement = np.zeros((8, 16, 3), dtype=np.uint8)
+        self.replacement[:, :, 0] = (np.arange(16) * 12).astype(np.uint8)
+        self.replacement[:, :, 1] = 60
+        self.replacement[:, :, 2] = 120
+        compositor = BackgroundCompositor(
+            self.replacement,
+            self.work_width,
+            self.work_height,
+            smoothing_alpha=1.0,
+            edge_feather_sigma=0.0,
+        )
+        self.renderer = StudioRenderer(
+            {"a": compositor},
+            {"glasses": StubOverlayBank()},
+            width=self.work_width,
+            height=self.work_height,
+        )
+        landmarks = np.zeros((478, 3), dtype=np.float32)
+        landmarks[:, 0] = np.linspace(0.20, 0.30, 478)
+        landmarks[:, 1] = 0.5
+        self.face = DetectedFace(landmarks, None, (2.0, 2.0))
+        self.settings = AppSettings(
+            background_mode="replace",
+            background_id="a",
+            accessory_id="glasses",
+            glasses_enabled=False,
+            glasses_mode="single",
+        )
+        self.frame = np.full((4, 8, 3), (0, 0, 255), dtype=np.uint8)
+        self.capture_frame = np.full((8, 16, 3), (0, 0, 255), dtype=np.uint8)
+
+    def test_capture_scales_subject_mask_and_uses_full_resolution_background(self) -> None:
+        selfie_mask = np.zeros((4, 8), dtype=np.float32)
+        selfie_mask[:, :4] = 1.0
+        vision = VisionResult(
+            landmarks=self.face.landmarks,
+            selfie_mask=selfie_mask,
+            faces=(self.face,),
+        )
+        preview = self.renderer.render(
+            self.frame, vision, self.settings, now=1.0
+        )
+
+        captured = self.renderer.render_capture(
+            self.capture_frame, vision, self.settings, preview.normalized_poses
+        )
+
+        self.assertEqual(captured.shape, (8, 16, 3))
+        np.testing.assert_array_equal(captured[4, 2], self.capture_frame[4, 2])
+        np.testing.assert_array_equal(captured[4, 14], self.replacement[4, 14])
+
+    def test_capture_keeps_hand_protection_at_target_size(self) -> None:
+        pixels = np.array(
+            [
+                [640, 500], [575, 430], [545, 400], [525, 365], [512, 330],
+                [600, 345], [600, 305], [600, 265], [600, 225],
+                [640, 335], [640, 285], [640, 240], [640, 195],
+                [675, 340], [680, 300], [685, 260], [688, 220],
+                [705, 355], [720, 325], [730, 295], [738, 265],
+            ],
+            dtype=np.float32,
+        )
+        normalized = pixels / np.array([1280.0, 720.0], dtype=np.float32)
+        hand = np.column_stack([normalized, np.zeros(21, dtype=np.float32)])
+        vision = VisionResult(
+            landmarks=None,
+            selfie_mask=np.zeros((4, 8), dtype=np.float32),
+            hand_landmarks=(hand,),
+            faces=(),
+        )
+        preview = self.renderer.render(
+            self.frame, vision, self.settings, now=1.0
+        )
+
+        captured = self.renderer.render_capture(
+            self.capture_frame, vision, self.settings, preview.normalized_poses
+        )
+
+        np.testing.assert_array_equal(captured[4, 8], self.capture_frame[4, 8])
 
 
 class FailureMessageTests(unittest.TestCase):

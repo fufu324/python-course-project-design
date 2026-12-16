@@ -37,9 +37,100 @@ class CatalogAndPhotoTests(unittest.TestCase):
             image = cv2.imread(str(option.path), cv2.IMREAD_UNCHANGED)
             self.assertIsNotNone(image, option.path)
             assert image is not None
-            self.assertEqual(image.shape, (320, 1024, 4), option.path)
+            self.assertEqual(image.shape, (480, 1024, 4), option.path)
             self.assertGreater(int(image[:, :, 3].max()), 200, option.path)
             self.assertEqual(int(image[:, :, 3].min()), 0, option.path)
+
+    def test_accessory_geometry_is_balanced_and_calibrated_for_try_on(self) -> None:
+        for option in ACCESSORIES:
+            with self.subTest(option=option.id):
+                image = cv2.imread(str(option.path), cv2.IMREAD_UNCHANGED)
+                self.assertIsNotNone(image, option.path)
+                assert image is not None
+                alpha = image[:, :, 3]
+                ys, xs = np.where(alpha > 32)
+                x_min, x_max = int(xs.min()), int(xs.max())
+                y_min, y_max = int(ys.min()), int(ys.max())
+
+                # Keep temples clear of the canvas edge and preserve a centred silhouette.
+                self.assertGreaterEqual(x_min, 8, option.path)
+                self.assertGreaterEqual(alpha.shape[1] - 1 - x_max, 8, option.path)
+                self.assertGreaterEqual(y_min, 24, option.path)
+                self.assertGreaterEqual(alpha.shape[0] - 1 - y_max, 24, option.path)
+                self.assertLessEqual(abs((x_min + x_max) - (alpha.shape[1] - 1)), 2)
+
+                # Mature try-on overlays cover roughly 2.5x IPD from temple tip to tip.
+                visible_width_in_eye_distances = (
+                    (x_max - x_min + 1) / alpha.shape[1] * option.width_to_eye_distance
+                )
+                self.assertGreaterEqual(visible_width_in_eye_distances, 2.35)
+                self.assertLessEqual(visible_width_in_eye_distances, 2.70)
+                self.assertGreaterEqual(option.offset_y_eye_ratio, 0.008)
+                self.assertLessEqual(option.offset_y_eye_ratio, 0.040)
+
+    def test_cat_effect_bundles_a_separate_original_sticker_layer(self) -> None:
+        option = get_accessory("cat_eye")
+        decoration_path = option.decoration_path
+        self.assertIsNotNone(decoration_path)
+        assert decoration_path is not None
+        self.assertTrue(decoration_path.exists())
+        options = option.overlay_options()
+        self.assertEqual(options["decoration_path"], decoration_path)
+        self.assertEqual(options["decoration_width_to_eye_distance"], 4.2)
+
+        image = cv2.imread(str(decoration_path), cv2.IMREAD_UNCHANGED)
+        self.assertIsNotNone(image, decoration_path)
+        assert image is not None
+        self.assertEqual(image.shape, (1440, 1400, 4))
+        alpha = image[:, :, 3]
+        height, width = alpha.shape
+        regions = {
+            "ears": alpha[: height // 3, :],
+            "left_contour": alpha[height // 5 : 3 * height // 5, : width // 3],
+            "right_contour": alpha[height // 5 : 3 * height // 5, 2 * width // 3 :],
+            "nose": alpha[height // 2 : 3 * height // 4, width // 3 : 2 * width // 3],
+            "chin": alpha[3 * height // 4 :, :],
+        }
+        for region_name, region in regions.items():
+            with self.subTest(region=region_name):
+                self.assertGreater(int((region > 32).sum()), 1000)
+
+        visible_y, visible_x = np.where(alpha > 32)
+        eye_distances_per_pixel = (
+            option.decoration_width_to_eye_distance / width
+        )
+        left_edge = (float(visible_x.min()) - width * 0.5) * eye_distances_per_pixel
+        right_edge = (float(visible_x.max()) - width * 0.5) * eye_distances_per_pixel
+        top_edge = (float(visible_y.min()) - height * 0.5) * eye_distances_per_pixel
+        bottom_edge = (float(visible_y.max()) - height * 0.5) * eye_distances_per_pixel
+        # Keep the cat face outside a typical face width and chin.
+        self.assertLessEqual(left_edge, -1.8)
+        self.assertGreaterEqual(right_edge, 1.8)
+        self.assertLessEqual(top_edge, -1.6)
+        self.assertGreaterEqual(bottom_edge, 1.9)
+
+        blue, green, red = (image[:, :, index].astype(np.int16) for index in range(3))
+        cream_core = (alpha > 180) & (red > 210) & (green > 200) & (blue > 170)
+        cocoa_outline = (alpha > 140) & (red < 120) & (green < 100) & (blue < 90)
+        self.assertGreater(int(cream_core.sum()), 20000)
+        self.assertGreater(int(cocoa_outline.sum()), 15000)
+
+        nose_region = (slice(840, 970), slice(620, 780))
+        pink_nose = (
+            (alpha[nose_region] > 180)
+            & (red[nose_region] > green[nose_region] + 35)
+            & (red[nose_region] > blue[nose_region] + 35)
+        )
+        self.assertGreater(int(pink_nose.sum()), 3000)
+        blush_region = (slice(850, 930), slice(340, 490))
+        self.assertGreater(int(alpha[blush_region].max()), 60)
+        self.assertGreater(
+            float((red[blush_region] - blue[blush_region]).mean()), 40.0
+        )
+
+        for accessory in ACCESSORIES:
+            if accessory.id != "cat_eye":
+                self.assertIsNone(accessory.decoration_path)
 
     def test_photo_store_saves_png_atomically_and_avoids_collisions(self) -> None:
         directory = make_test_directory()

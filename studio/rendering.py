@@ -13,6 +13,11 @@ LEFT_EYE_INDICES = (33, 133)
 RIGHT_EYE_INDICES = (362, 263)
 CANONICAL_EYE_DISTANCE_CM = 6.3
 DEFAULT_DEPTH_TO_EYE_DISTANCE = 8.5
+SCALE_TREND_WINDOW = 6
+SCALE_TREND_MIN_RATE = 0.036
+SCALE_FAST_TIME_CONSTANT = 0.055
+SCALE_FAST_MAX_ALPHA = 0.85
+SCALE_FAST_HOLD_SECONDS = 0.20
 
 
 def resize_cover(image: np.ndarray, width: int, height: int) -> np.ndarray:
@@ -226,7 +231,8 @@ class BackgroundCompositor:
         self.height = int(height)
         self.smoothing_alpha = float(np.clip(smoothing_alpha, 0.0, 1.0))
         self.edge_feather_sigma = max(0.0, float(edge_feather_sigma))
-        self._replacement = resize_cover(replacement_bgr, self.width, self.height)
+        self._replacement_source = np.ascontiguousarray(replacement_bgr.copy())
+        self._replacement = resize_cover(self._replacement_source, self.width, self.height)
         self._smoothed_mask: np.ndarray | None = None
 
     def reset(self) -> None:
@@ -304,6 +310,53 @@ class BackgroundCompositor:
         background = self._replacement if mode == "replace" else self._blurred_background(frame_bgr)
         return cv2.blendLinear(frame_bgr, background, smoothed, 1.0 - smoothed)
 
+    def compose_snapshot(
+        self,
+        frame_bgr: np.ndarray,
+        confidence_mask: np.ndarray | None,
+        mode: str,
+        *,
+        hand_mask: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Compose one full-size capture without changing temporal mask state."""
+        if mode not in {"replace", "blur"}:
+            raise ValueError(f"Unsupported background mode: {mode}")
+        if frame_bgr.ndim != 3 or frame_bgr.shape[2] < 3 or frame_bgr.size == 0:
+            raise ValueError("Expected a non-empty color frame")
+        height, width = frame_bgr.shape[:2]
+
+        def prepare_mask(candidate: np.ndarray | None) -> np.ndarray | None:
+            if candidate is None:
+                return None
+            value = np.asarray(candidate, dtype=np.float32)
+            if value.ndim == 3:
+                value = value[:, :, 0]
+            if value.ndim != 2 or value.size == 0:
+                return None
+            if value.shape != (height, width):
+                value = cv2.resize(
+                    value, (width, height), interpolation=cv2.INTER_LINEAR
+                )
+            return np.clip(value, 0.0, 1.0)
+
+        mask = prepare_mask(confidence_mask)
+        hand = prepare_mask(hand_mask)
+        if mask is not None and self.edge_feather_sigma > 0.0:
+            scale = max(width / self.width, height / self.height)
+            mask = cv2.GaussianBlur(
+                mask, (0, 0), self.edge_feather_sigma * scale
+            )
+        if hand is not None:
+            mask = hand if mask is None else np.maximum(mask, hand)
+
+        if mode == "replace":
+            background = resize_cover(self._replacement_source, width, height)
+        else:
+            background = self._blurred_background(frame_bgr)
+        if mask is None:
+            return background.copy()
+        return cv2.blendLinear(frame_bgr, background, mask, 1.0 - mask)
+
     def _no_subject_composite(self, frame_bgr: np.ndarray, mode: str) -> np.ndarray:
         self._smoothed_mask = None
         if mode == "replace":
@@ -311,11 +364,12 @@ class BackgroundCompositor:
         return self._blurred_background(frame_bgr)
 
     def _blurred_background(self, frame_bgr: np.ndarray) -> np.ndarray:
-        small_width = max(1, self.width // 4)
-        small_height = max(1, self.height // 4)
+        height, width = frame_bgr.shape[:2]
+        small_width = max(1, width // 4)
+        small_height = max(1, height // 4)
         small = cv2.resize(frame_bgr, (small_width, small_height), interpolation=cv2.INTER_AREA)
         small = cv2.GaussianBlur(small, (0, 0), 5.5)
-        return cv2.resize(small, (self.width, self.height), interpolation=cv2.INTER_LINEAR)
+        return cv2.resize(small, (width, height), interpolation=cv2.INTER_LINEAR)
 
 
 @dataclass(frozen=True)
@@ -366,6 +420,10 @@ class AccessoryOverlay:
         width_to_eye_distance: float = 2.2,
         offset_x_eye_ratio: float = 0.0,
         offset_y_eye_ratio: float = 0.0,
+        decoration_path: str | Path | None = None,
+        decoration_width_to_eye_distance: float = 1.0,
+        decoration_offset_x_eye_ratio: float = 0.0,
+        decoration_offset_y_eye_ratio: float = 0.0,
         smoothing_time_constant: float = 0.030,
         grace_seconds: float = 0.24,
         scale_smoothing_time_constant: float = 0.26,
@@ -408,14 +466,49 @@ class AccessoryOverlay:
         self.shadow_offset_y = float(shadow_offset_y)
         self.default_depth_to_eye_distance = float(np.clip(default_depth_to_eye_distance, 4.0, 20.0))
 
+        self.decoration_image: np.ndarray | None = None
+        self.decoration_width = 0
+        self.decoration_height = 0
+        self.decoration_width_to_eye_distance = 0.0
+        self.decoration_offset_x_eye_ratio = 0.0
+        self.decoration_offset_y_eye_ratio = 0.0
+        if decoration_path is not None:
+            decoration = cv2.imread(str(decoration_path), cv2.IMREAD_UNCHANGED)
+            if decoration is None:
+                raise FileNotFoundError(
+                    f"Unable to load accessory image: {decoration_path}"
+                )
+            if decoration.ndim == 2:
+                decoration = cv2.cvtColor(decoration, cv2.COLOR_GRAY2BGRA)
+            elif decoration.shape[2] == 3:
+                decoration = cv2.cvtColor(decoration, cv2.COLOR_BGR2BGRA)
+            if decoration.shape[2] != 4:
+                raise ValueError("Accessory decoration must have an alpha channel")
+            if float(decoration_width_to_eye_distance) <= 0.0:
+                raise ValueError("decoration_width_to_eye_distance must be positive")
+            self.decoration_image = np.ascontiguousarray(decoration)
+            self.decoration_width = int(decoration.shape[1])
+            self.decoration_height = int(decoration.shape[0])
+            self.decoration_width_to_eye_distance = float(
+                decoration_width_to_eye_distance
+            )
+            self.decoration_offset_x_eye_ratio = float(
+                decoration_offset_x_eye_ratio
+            )
+            self.decoration_offset_y_eye_ratio = float(
+                decoration_offset_y_eye_ratio
+            )
+
         self._smoothed_center: np.ndarray | None = None
         self._smoothed_distance = 0.0
         self._smoothed_angle = 0.0
         self._recent_distances: list[float] = []
+        self._scale_history: list[float] = []
         self._recent_depths: list[float] = []
         self._smoothed_yaw = 0.0
         self._smoothed_pitch = 0.0
         self._smoothed_depth = self.default_depth_to_eye_distance
+        self._scale_fast_until = -math.inf
         self._last_seen_time: float | None = None
         self._last_update_time: float | None = None
 
@@ -424,10 +517,12 @@ class AccessoryOverlay:
         self._smoothed_distance = 0.0
         self._smoothed_angle = 0.0
         self._recent_distances = []
+        self._scale_history = []
         self._recent_depths = []
         self._smoothed_yaw = 0.0
         self._smoothed_pitch = 0.0
         self._smoothed_depth = self.default_depth_to_eye_distance
+        self._scale_fast_until = -math.inf
         self._last_seen_time = None
         self._last_update_time = None
 
@@ -454,10 +549,12 @@ class AccessoryOverlay:
                 self._smoothed_distance = raw_distance
                 self._smoothed_angle = raw_angle
                 self._recent_distances = [raw_distance]
+                self._scale_history = [raw_distance]
                 self._recent_depths = [raw_pose.depth_to_eye_distance]
                 self._smoothed_yaw = raw_pose.yaw_radians
                 self._smoothed_pitch = raw_pose.pitch_radians
                 self._smoothed_depth = raw_pose.depth_to_eye_distance
+                self._scale_fast_until = -math.inf
             else:
                 delta = max(
                     0.0,
@@ -495,12 +592,26 @@ class AccessoryOverlay:
                 self._smoothed_yaw += (raw_pose.yaw_radians - self._smoothed_yaw) * rotation_alpha
                 self._smoothed_pitch += (raw_pose.pitch_radians - self._smoothed_pitch) * rotation_alpha
 
-                # Scale and depth follow a slow, median-filtered track so a blink cannot
-                # briefly inflate or shrink the accessory while real distance changes still land.
+                # Keep the median filter for blink rejection, then accelerate only after a
+                # sustained same-direction trend so forward/back motion does not lag.
                 self._remember_scale(raw_distance, raw_pose.depth_to_eye_distance)
                 stable_distance = float(np.median(self._recent_distances))
-                scale_alpha = 1.0 - math.exp(-delta / self.scale_smoothing_time_constant)
-                scale_alpha = float(np.clip(scale_alpha, 0.0, 0.5))
+                if self._has_sustained_scale_motion(stable_distance, delta):
+                    self._scale_fast_until = now + SCALE_FAST_HOLD_SECONDS
+                fast_scale = now <= self._scale_fast_until
+                scale_time_constant = (
+                    SCALE_FAST_TIME_CONSTANT
+                    if fast_scale
+                    else self.scale_smoothing_time_constant
+                )
+                scale_alpha = 1.0 - math.exp(-delta / scale_time_constant)
+                scale_alpha = float(
+                    np.clip(
+                        scale_alpha,
+                        0.0,
+                        SCALE_FAST_MAX_ALPHA if fast_scale else 0.5,
+                    )
+                )
                 if abs(stable_distance - self._smoothed_distance) > (
                     self._smoothed_distance * self.scale_deadband
                 ):
@@ -532,11 +643,28 @@ class AccessoryOverlay:
 
     def _remember_scale(self, distance: float, depth: float) -> None:
         self._recent_distances.append(distance)
+        self._scale_history.append(distance)
         self._recent_depths.append(depth)
         if len(self._recent_distances) > 5:
             del self._recent_distances[0]
+        if len(self._scale_history) > SCALE_TREND_WINDOW:
+            del self._scale_history[0]
         if len(self._recent_depths) > 5:
             del self._recent_depths[0]
+
+    def _has_sustained_scale_motion(self, stable_distance: float, delta: float) -> bool:
+        if len(self._scale_history) < SCALE_TREND_WINDOW or delta <= 0.0:
+            return False
+        steps = [
+            current - previous
+            for previous, current in zip(
+                self._scale_history, self._scale_history[1:]
+            )
+        ]
+        min_step = max(abs(stable_distance), 1e-6) * SCALE_TREND_MIN_RATE * delta
+        if all(step > min_step for step in steps):
+            return True
+        return all(step < -min_step for step in steps)
 
     def _current_pose(self, opacity: float) -> OverlayPose:
         assert self._smoothed_center is not None
@@ -609,19 +737,53 @@ class AccessoryOverlay:
         return yaw, pitch, depth
 
     def transform_matrix(self, pose: OverlayPose, frame_width: int, frame_height: int) -> np.ndarray:
+        return self._layer_transform_matrix(
+            pose,
+            self.image_width,
+            self.image_height,
+            self.width_to_eye_distance,
+            self.offset_x_eye_ratio,
+            self.offset_y_eye_ratio,
+        )
+
+    def decoration_transform_matrix(
+        self, pose: OverlayPose, frame_width: int, frame_height: int
+    ) -> np.ndarray | None:
+        if self.decoration_image is None:
+            return None
+        return self._layer_transform_matrix(
+            pose,
+            self.decoration_width,
+            self.decoration_height,
+            self.decoration_width_to_eye_distance,
+            self.decoration_offset_x_eye_ratio,
+            self.decoration_offset_y_eye_ratio,
+        )
+
+    def _layer_transform_matrix(
+        self,
+        pose: OverlayPose,
+        image_width: int,
+        image_height: int,
+        width_to_eye_distance: float,
+        offset_x_eye_ratio: float,
+        offset_y_eye_ratio: float,
+    ) -> np.ndarray:
         if pose.eye_distance <= 0:
             raise ValueError("Overlay pose has zero eye distance")
-        if self.width_to_eye_distance <= 0.0:
+        if width_to_eye_distance <= 0.0:
             raise ValueError("width_to_eye_distance must be positive")
+        if image_width <= 0 or image_height <= 0:
+            raise ValueError("Layer dimensions must be positive")
         eye_dx = pose.eye_b_x - pose.eye_a_x
         eye_dy = pose.eye_b_y - pose.eye_a_y
         distance = pose.eye_distance
         ux, uy = eye_dx / distance, eye_dy / distance
         up_x, up_y = uy, -ux
 
-        source_cx = self.image_width * 0.5
-        source_cy = self.image_height * 0.5
-        unit_scale = self.width_to_eye_distance / self.image_width
+        source_cx = image_width * 0.5
+        source_cy = image_height * 0.5
+        unit_scale = width_to_eye_distance / image_width
         depth_camera = max(2.0, float(pose.depth_to_eye_distance))
         cos_yaw = math.cos(pose.yaw_radians)
         sin_yaw = math.sin(pose.yaw_radians)
@@ -642,8 +804,8 @@ class AccessoryOverlay:
         if abs(projected_eye_span) < 1e-6:
             raise ValueError("Overlay pose produces a degenerate perspective")
 
-        offset_x = self.offset_x_eye_ratio * distance
-        offset_y = self.offset_y_eye_ratio * distance
+        offset_x = offset_x_eye_ratio * distance
+        offset_y = offset_y_eye_ratio * distance
 
         def project(u: float, v: float) -> list[float]:
             local_x = (u - source_cx) * unit_scale
@@ -666,9 +828,9 @@ class AccessoryOverlay:
         source_corners = np.array(
             [
                 [0.0, 0.0],
-                [float(self.image_width), 0.0],
-                [float(self.image_width), float(self.image_height)],
-                [0.0, float(self.image_height)],
+                [float(image_width), 0.0],
+                [float(image_width), float(image_height)],
+                [0.0, float(image_height)],
             ],
             dtype=np.float32,
         )
@@ -682,8 +844,48 @@ class AccessoryOverlay:
         if pose.opacity <= 0.01 or pose.eye_distance <= 0:
             return frame_bgr
         height, width = frame_bgr.shape[:2]
+        if self.decoration_image is not None:
+            decoration_matrix = self.decoration_transform_matrix(pose, width, height)
+            if decoration_matrix is not None:
+                self._draw_layer(
+                    frame_bgr,
+                    pose,
+                    self.decoration_image,
+                    decoration_matrix,
+                    shadow_opacity=0.0,
+                    shadow_blur=0.0,
+                    shadow_offset_x=0.0,
+                    shadow_offset_y=0.0,
+                )
         matrix = self.transform_matrix(pose, width, height)
-        x1, y1, x2, y2 = self._destination_bounds(matrix, width, height)
+        return self._draw_layer(
+            frame_bgr,
+            pose,
+            self.image,
+            matrix,
+            shadow_opacity=self.shadow_opacity,
+            shadow_blur=self.shadow_blur,
+            shadow_offset_x=self.shadow_offset_x,
+            shadow_offset_y=self.shadow_offset_y,
+        )
+
+    def _draw_layer(
+        self,
+        frame_bgr: np.ndarray,
+        pose: OverlayPose,
+        layer: np.ndarray,
+        matrix: np.ndarray,
+        *,
+        shadow_opacity: float,
+        shadow_blur: float,
+        shadow_offset_x: float,
+        shadow_offset_y: float,
+    ) -> np.ndarray:
+        height, width = frame_bgr.shape[:2]
+        layer_height, layer_width = layer.shape[:2]
+        x1, y1, x2, y2 = self._destination_bounds(
+            matrix, width, height, layer_width, layer_height
+        )
         if x2 <= x1 or y2 <= y1:
             return frame_bgr
 
@@ -692,7 +894,7 @@ class AccessoryOverlay:
             dtype=np.float64,
         ) @ matrix
         warped = cv2.warpPerspective(
-            self.image,
+            layer,
             roi_matrix.astype(np.float32),
             (x2 - x1, y2 - y1),
             flags=cv2.INTER_LINEAR,
@@ -701,13 +903,13 @@ class AccessoryOverlay:
         )
         alpha = (warped[:, :, 3].astype(np.float32) / 255.0) * pose.opacity
         roi = frame_bgr[y1:y2, x1:x2].astype(np.float32)
-        if self.shadow_opacity > 0.0:
-            shadow = cv2.GaussianBlur(alpha, (0, 0), self.shadow_blur) if self.shadow_blur > 0 else alpha
-            if self.shadow_offset_x or self.shadow_offset_y:
+        if shadow_opacity > 0.0:
+            shadow = cv2.GaussianBlur(alpha, (0, 0), shadow_blur) if shadow_blur > 0 else alpha
+            if shadow_offset_x or shadow_offset_y:
                 shadow = cv2.warpAffine(
                     shadow,
                     np.array(
-                        [[1.0, 0.0, self.shadow_offset_x], [0.0, 1.0, self.shadow_offset_y]],
+                        [[1.0, 0.0, shadow_offset_x], [0.0, 1.0, shadow_offset_y]],
                         dtype=np.float32,
                     ),
                     (x2 - x1, y2 - y1),
@@ -715,20 +917,27 @@ class AccessoryOverlay:
                     borderMode=cv2.BORDER_CONSTANT,
                     borderValue=0.0,
                 )
-            shadow = np.clip(shadow * self.shadow_opacity, 0.0, 0.85)
+            shadow = np.clip(shadow * shadow_opacity, 0.0, 0.85)
             roi *= 1.0 - shadow[:, :, None]
         alpha_map = alpha[:, :, None]
         blended = roi * (1.0 - alpha_map) + warped[:, :, :3].astype(np.float32) * alpha_map
         frame_bgr[y1:y2, x1:x2] = np.clip(blended + 0.5, 0.0, 255.0).astype(np.uint8)
         return frame_bgr
 
-    def _destination_bounds(self, matrix: np.ndarray, width: int, height: int) -> tuple[int, int, int, int]:
+    def _destination_bounds(
+        self,
+        matrix: np.ndarray,
+        width: int,
+        height: int,
+        image_width: int,
+        image_height: int,
+    ) -> tuple[int, int, int, int]:
         corners = np.array(
             [
                 [0.0, 0.0],
-                [float(self.image_width), 0.0],
-                [float(self.image_width), float(self.image_height)],
-                [0.0, float(self.image_height)],
+                [float(image_width), 0.0],
+                [float(image_width), float(image_height)],
+                [0.0, float(image_height)],
             ],
             dtype=np.float32,
         ).reshape(-1, 1, 2)
@@ -749,7 +958,7 @@ class AccessoryOverlayBank:
         *,
         max_wearers: int = 4,
         match_distance: float = 0.20,
-        overlay_options: dict[str, float] | None = None,
+        overlay_options: dict[str, object] | None = None,
     ) -> None:
         self.max_wearers = max(1, int(max_wearers))
         self.match_distance = max(0.02, float(match_distance))

@@ -89,6 +89,35 @@ class RenderingTests(unittest.TestCase):
         self.assertEqual(blurred.shape, frame.shape)
         self.assertTrue(np.all(blurred == 240))
 
+    def test_snapshot_composition_uses_source_size_without_touching_smoothed_mask(self) -> None:
+        width, height = 4, 2
+        source = np.zeros((4, 8, 3), dtype=np.uint8)
+        source[:, :, 0] = (np.arange(8) * 20).astype(np.uint8)
+        compositor = BackgroundCompositor(
+            source,
+            width,
+            height,
+            smoothing_alpha=0.5,
+            edge_feather_sigma=0.0,
+        )
+        frame = np.full((height, width, 3), 255, dtype=np.uint8)
+        compositor.compose(
+            frame, np.ones((height, width), dtype=np.float32), "replace"
+        )
+
+        capture_frame = np.full((4, 8, 3), 10, dtype=np.uint8)
+        snapshot = compositor.compose_snapshot(
+            capture_frame,
+            np.zeros((height, width), dtype=np.float32),
+            "replace",
+        )
+        np.testing.assert_array_equal(snapshot, source)
+
+        after = compositor.compose(
+            frame, np.zeros((height, width), dtype=np.float32), "replace"
+        )
+        self.assertGreater(int(after[0, 0, 0]), 0)
+
     def test_accessory_overlay_draws_at_eye_center_and_keeps_outside_clean(self) -> None:
         temp_dir = make_test_directory()
         try:
@@ -300,7 +329,20 @@ class RenderingTests(unittest.TestCase):
                     make_landmarks((center_x - half, 0.42), (center_x + half, 0.42)),
                     now=now,
                 )
-            for _ in range(30):
+            self.assertIsNotNone(pose)
+            assert pose is not None
+            # Sustained movement should track during motion, not only after it stops.
+            self.assertGreaterEqual(pose.eye_distance, 0.30 * 0.92)
+            for _ in range(5):
+                now += 1.0 / 30.0
+                pose = overlay.update(
+                    make_landmarks((center_x - 0.15, 0.42), (center_x + 0.15, 0.42)),
+                    now=now,
+                )
+            self.assertIsNotNone(pose)
+            assert pose is not None
+            self.assertAlmostEqual(pose.eye_distance, 0.30, delta=0.30 * 0.03)
+            for _ in range(25):
                 now += 1.0 / 30.0
                 pose = overlay.update(
                     make_landmarks((center_x - 0.15, 0.42), (center_x + 0.15, 0.42)),
@@ -317,7 +359,20 @@ class RenderingTests(unittest.TestCase):
                     make_landmarks((center_x - half, 0.42), (center_x + half, 0.42)),
                     now=now,
                 )
-            for _ in range(30):
+            self.assertIsNotNone(pose)
+            assert pose is not None
+            progress = (0.30 - pose.eye_distance) / (0.30 - 0.16)
+            self.assertGreaterEqual(progress, 0.75)
+            for _ in range(5):
+                now += 1.0 / 30.0
+                pose = overlay.update(
+                    make_landmarks((center_x - 0.08, 0.42), (center_x + 0.08, 0.42)),
+                    now=now,
+                )
+            self.assertIsNotNone(pose)
+            assert pose is not None
+            self.assertAlmostEqual(pose.eye_distance, 0.16, delta=0.16 * 0.03)
+            for _ in range(25):
                 now += 1.0 / 30.0
                 pose = overlay.update(
                     make_landmarks((center_x - 0.08, 0.42), (center_x + 0.08, 0.42)),
@@ -326,6 +381,59 @@ class RenderingTests(unittest.TestCase):
             self.assertIsNotNone(pose)
             assert pose is not None
             self.assertAlmostEqual(pose.eye_distance, 0.16, delta=0.16 * 0.02)
+        finally:
+            remove_test_directory(temp_dir)
+
+    def test_accessory_scale_follows_sustained_motion_at_target_frame_rate(self) -> None:
+        temp_dir = make_test_directory()
+        try:
+            asset_path = temp_dir / "glasses.png"
+            cv2.imwrite(str(asset_path), np.full((20, 40, 4), 255, dtype=np.uint8))
+            overlay = AccessoryOverlay(asset_path)
+            center_x = 0.45
+            now = 1.0
+            pose = overlay.update(
+                make_landmarks((center_x - 0.10, 0.42), (center_x + 0.10, 0.42)),
+                now=now,
+            )
+            self.assertIsNotNone(pose)
+
+            for step in range(1, 16):
+                now += 1.0 / 15.0
+                half = (0.20 + 0.10 * step / 15.0) * 0.5
+                pose = overlay.update(
+                    make_landmarks((center_x - half, 0.42), (center_x + half, 0.42)),
+                    now=now,
+                )
+            assert pose is not None
+            self.assertGreaterEqual(pose.eye_distance, 0.30 * 0.92)
+            for _ in range(5):
+                now += 1.0 / 15.0
+                pose = overlay.update(
+                    make_landmarks((center_x - 0.15, 0.42), (center_x + 0.15, 0.42)),
+                    now=now,
+                )
+            assert pose is not None
+            self.assertAlmostEqual(pose.eye_distance, 0.30, delta=0.30 * 0.03)
+
+            for step in range(1, 16):
+                now += 1.0 / 15.0
+                half = (0.30 - 0.14 * step / 15.0) * 0.5
+                pose = overlay.update(
+                    make_landmarks((center_x - half, 0.42), (center_x + half, 0.42)),
+                    now=now,
+                )
+            assert pose is not None
+            progress = (0.30 - pose.eye_distance) / (0.30 - 0.16)
+            self.assertGreaterEqual(progress, 0.75)
+            for _ in range(5):
+                now += 1.0 / 15.0
+                pose = overlay.update(
+                    make_landmarks((center_x - 0.08, 0.42), (center_x + 0.08, 0.42)),
+                    now=now,
+                )
+            assert pose is not None
+            self.assertAlmostEqual(pose.eye_distance, 0.16, delta=0.16 * 0.03)
         finally:
             remove_test_directory(temp_dir)
 
@@ -492,6 +600,124 @@ class RenderingTests(unittest.TestCase):
         self.assertGreater(float(isolated[40, 20]), 0.9)
         self.assertGreater(float(isolated[40, 55]), 0.85)
         self.assertEqual(float(isolated[40, 97]), 0.0)
+
+    def test_accessory_decoration_layer_draws_behind_frame_and_follows_pose(self) -> None:
+        temp_dir = make_test_directory()
+        try:
+            main_path = temp_dir / "frame.png"
+            decoration_path = temp_dir / "decoration.png"
+            frame_asset = np.zeros((50, 100, 4), dtype=np.uint8)
+            frame_asset[20:30, 30:70] = (255, 0, 0, 255)
+            cv2.imwrite(str(main_path), frame_asset)
+            decoration_asset = np.zeros((140, 140, 4), dtype=np.uint8)
+            decoration_asset[55:85, 30:110] = (0, 255, 0, 255)
+            cv2.imwrite(str(decoration_path), decoration_asset)
+
+            overlay = AccessoryOverlay(
+                main_path,
+                width_to_eye_distance=2.0,
+                decoration_path=decoration_path,
+                decoration_width_to_eye_distance=3.0,
+                shadow_opacity=0.0,
+            )
+            frame = np.zeros((300, 400, 3), dtype=np.uint8)
+            pose = OverlayPose(150.0, 150.0, 250.0, 150.0)
+
+            result = overlay.draw(frame, pose)
+
+            self.assertGreater(int(result[125, 200, 1]), 200)
+            self.assertGreater(int(result[150, 200, 0]), 200)
+            self.assertEqual(int(result[10, 10].sum()), 0)
+        finally:
+            remove_test_directory(temp_dir)
+
+    def test_decoration_layer_shares_head_pose_perspective(self) -> None:
+        temp_dir = make_test_directory()
+        try:
+            main_path = temp_dir / "frame.png"
+            decoration_path = temp_dir / "decoration.png"
+            cv2.imwrite(str(main_path), np.zeros((20, 40, 4), dtype=np.uint8))
+            cv2.imwrite(
+                str(decoration_path),
+                np.full((140, 140, 4), 255, dtype=np.uint8),
+            )
+            overlay = AccessoryOverlay(
+                main_path,
+                decoration_path=decoration_path,
+                decoration_width_to_eye_distance=3.0,
+            )
+            edge = np.array(
+                [[[0.0, 0.0]], [[70.0, 0.0]], [[140.0, 0.0]]],
+                dtype=np.float32,
+            )
+
+            front = overlay.decoration_transform_matrix(
+                OverlayPose(200.0, 180.0, 300.0, 180.0), 640, 360
+            )
+            side = overlay.decoration_transform_matrix(
+                OverlayPose(
+                    200.0,
+                    180.0,
+                    300.0,
+                    180.0,
+                    yaw_radians=0.58,
+                    pitch_radians=0.08,
+                ),
+                640,
+                360,
+            )
+            assert front is not None and side is not None
+            front_points = cv2.perspectiveTransform(edge, front).reshape(-1, 2)
+            side_points = cv2.perspectiveTransform(edge, side).reshape(-1, 2)
+            front_left = float(front_points[1, 0] - front_points[0, 0])
+            front_right = float(front_points[2, 0] - front_points[1, 0])
+            side_left = float(side_points[1, 0] - side_points[0, 0])
+            side_right = float(side_points[2, 0] - side_points[1, 0])
+            self.assertAlmostEqual(front_left, front_right, delta=1e-3)
+            self.assertGreater(side_left, side_right * 1.03)
+        finally:
+            remove_test_directory(temp_dir)
+
+    def test_decoration_scale_tracks_approach_and_capture_resolution(self) -> None:
+        temp_dir = make_test_directory()
+        try:
+            main_path = temp_dir / "frame.png"
+            decoration_path = temp_dir / "decoration.png"
+            cv2.imwrite(str(main_path), np.zeros((20, 40, 4), dtype=np.uint8))
+            cv2.imwrite(
+                str(decoration_path),
+                np.full((140, 140, 4), 255, dtype=np.uint8),
+            )
+            overlay = AccessoryOverlay(
+                main_path,
+                width_to_eye_distance=2.0,
+                decoration_path=decoration_path,
+                decoration_width_to_eye_distance=2.0,
+            )
+            edge = np.array(
+                [[[0.0, 0.0]], [[140.0, 0.0]]], dtype=np.float32
+            )
+
+            far_pose = OverlayPose(270.0, 300.0, 330.0, 300.0)
+            near_pose = OverlayPose(240.0, 300.0, 360.0, 300.0)
+            far_matrix = overlay.decoration_transform_matrix(far_pose, 600, 600)
+            near_matrix = overlay.decoration_transform_matrix(near_pose, 600, 600)
+            capture_matrix = overlay.decoration_transform_matrix(
+                scale_overlay_pose(near_pose, 2.0, 2.0), 1200, 1200
+            )
+            assert far_matrix is not None
+            assert near_matrix is not None
+            assert capture_matrix is not None
+            far_points = cv2.perspectiveTransform(edge, far_matrix).reshape(-1, 2)
+            near_points = cv2.perspectiveTransform(edge, near_matrix).reshape(-1, 2)
+            capture_points = cv2.perspectiveTransform(edge, capture_matrix).reshape(-1, 2)
+            far_width = float(far_points[1, 0] - far_points[0, 0])
+            near_width = float(near_points[1, 0] - near_points[0, 0])
+            capture_width = float(capture_points[1, 0] - capture_points[0, 0])
+            self.assertAlmostEqual(near_width / far_width, 2.0, delta=0.01)
+            self.assertAlmostEqual(capture_width / near_width, 2.0, delta=0.01)
+        finally:
+            remove_test_directory(temp_dir)
 
     def test_overlay_bank_keeps_identity_when_face_order_changes(self) -> None:
         temp_dir = make_test_directory()

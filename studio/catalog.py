@@ -23,13 +23,33 @@ class AccessoryOption:
     width_to_eye_distance: float = 2.2
     offset_x_eye_ratio: float = 0.0
     offset_y_eye_ratio: float = 0.0
+    decoration_path: Path | None = None
+    decoration_width_to_eye_distance: float = 1.0
+    decoration_offset_x_eye_ratio: float = 0.0
+    decoration_offset_y_eye_ratio: float = 0.0
 
-    def overlay_options(self) -> dict[str, float]:
-        return {
+    def overlay_options(self) -> dict[str, object]:
+        options: dict[str, object] = {
             "width_to_eye_distance": self.width_to_eye_distance,
             "offset_x_eye_ratio": self.offset_x_eye_ratio,
             "offset_y_eye_ratio": self.offset_y_eye_ratio,
         }
+        if self.decoration_path is not None:
+            options.update(
+                {
+                    "decoration_path": self.decoration_path,
+                    "decoration_width_to_eye_distance": (
+                        self.decoration_width_to_eye_distance
+                    ),
+                    "decoration_offset_x_eye_ratio": (
+                        self.decoration_offset_x_eye_ratio
+                    ),
+                    "decoration_offset_y_eye_ratio": (
+                        self.decoration_offset_y_eye_ratio
+                    ),
+                }
+            )
+        return options
 
 
 BACKGROUNDS: tuple[BackgroundOption, ...] = (
@@ -59,23 +79,26 @@ ACCESSORIES: tuple[AccessoryOption, ...] = (
         name="圆框金属",
         caption="日常清爽",
         path=ACCESSORIES_DIR / "round_glasses.png",
-        width_to_eye_distance=2.2,
+        width_to_eye_distance=2.58,
+        offset_y_eye_ratio=0.028,
     ),
     AccessoryOption(
         id="sunglasses",
         name="复古墨镜",
         caption="深色镜片",
         path=ACCESSORIES_DIR / "sun_glasses.png",
-        width_to_eye_distance=2.23,
-        offset_y_eye_ratio=0.006,
+        width_to_eye_distance=2.58,
+        offset_y_eye_ratio=0.012,
     ),
     AccessoryOption(
         id="cat_eye",
-        name="猫眼细框",
-        caption="轻盈修饰",
+        name="猫系玳瑁",
+        caption="手绘猫耳 · 玳瑁大框",
         path=ACCESSORIES_DIR / "cat_eye_glasses.png",
-        width_to_eye_distance=2.26,
-        offset_y_eye_ratio=0.002,
+        width_to_eye_distance=2.58,
+        offset_y_eye_ratio=0.020,
+        decoration_path=ACCESSORIES_DIR / "cat_face_stickers.png",
+        decoration_width_to_eye_distance=4.2,
     ),
 )
 

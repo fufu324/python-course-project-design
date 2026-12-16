@@ -14,7 +14,7 @@ class PhotoSaveError(RuntimeError):
 
 
 class PhotoStore:
-    """Save full-resolution working-canvas frames as uniquely named PNG photos."""
+    """Save captured frames as uniquely named PNG photos."""
 
     def __init__(self, directory: Path) -> None:
         self.directory = Path(directory)

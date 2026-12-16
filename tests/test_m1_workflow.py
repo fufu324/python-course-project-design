@@ -15,6 +15,8 @@ from studio.catalog import ACCESSORY_IDS, BACKGROUND_IDS
 from studio.m1_app import (
     ACTION_BAR_HEIGHT,
     BACKGROUND_MODE_CYCLE,
+    CAMERA_REQUEST_HEIGHT,
+    CAMERA_REQUEST_WIDTH,
     CARD_BG,
     CARD_DISABLED_BG,
     FLASH_ALPHAS,
@@ -73,6 +75,24 @@ class FakeCameraReader:
         self.closed = True
 
 
+class RecordingFakeCameraReader(FakeCameraReader):
+    frame_bgr = np.full((540, 960, 3), 96, dtype=np.uint8)
+    init_records: list[tuple[int, int, int, float]] = []
+
+    def __init__(
+        self,
+        index: int = 0,
+        width: int = 0,
+        height: int = 0,
+        fps: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.init_records.append((index, width, height, fps))
+
+    def read(self) -> tuple[bool, np.ndarray]:
+        return True, self.frame_bgr.copy()
+
+
 class FakeShutterSoundPlayer:
     def __init__(self, result: bool = True) -> None:
         self.result = result
@@ -93,10 +113,15 @@ class M1WorkflowTests(unittest.TestCase):
         remove_test_directory(self.directory)
 
     @contextmanager
-    def _create_app(self, *, idle: bool = False):
+    def _create_app(
+        self,
+        *,
+        idle: bool = False,
+        camera_class=FakeCameraReader,
+    ):
         with (
             patch("studio.m1_app.VisionProcessor", FakeVisionProcessor),
-            patch("studio.m1_app.CameraReader", FakeCameraReader),
+            patch("studio.m1_app.CameraReader", camera_class),
             patch("studio.m1_app.SETTINGS_PATH", self.settings_path),
             patch("studio.m1_app.PHOTOS_DIR", self.photos_dir),
         ):
@@ -120,6 +145,8 @@ class M1WorkflowTests(unittest.TestCase):
                         lambda: not app._worker_active,
                         timeout=3.0,
                     )
+                if app._worker_thread is not None:
+                    app._worker_thread.join(timeout=3.0)
                 app._closing = True
                 app._cancel_polling(keep_events=False)
                 try:
@@ -129,6 +156,13 @@ class M1WorkflowTests(unittest.TestCase):
 
     def _persisted_settings(self) -> dict:
         return json.loads(self.settings_path.read_text(encoding="utf-8"))
+
+    @staticmethod
+    def _preview_center_matches(app: M1Application, color: np.ndarray) -> bool:
+        frame = app._last_preview_frame
+        if frame is None or frame.size == 0:
+            return False
+        return bool(np.array_equal(frame[frame.shape[0] // 2, frame.shape[1] // 2], color))
 
     def test_ui_workflow_persists_selection_captures_photo_and_closes(self) -> None:
         with self._create_app() as app:
@@ -192,6 +226,159 @@ class M1WorkflowTests(unittest.TestCase):
                 self._pump_until(app, lambda: not app._worker_active, timeout=3.0)
             )
             self.assertFalse(app._worker_active)
+
+    def test_camera_requests_1280x720_and_saves_full_resolution_photo(self) -> None:
+        frame = np.full((720, 1280, 3), 90, dtype=np.uint8)
+        frame[:, :, 1] = 120
+        frame[:, :, 2] = 160
+
+        class HighResolutionCamera(RecordingFakeCameraReader):
+            frame_bgr = frame
+            init_records = []
+
+        with self._create_app(camera_class=HighResolutionCamera) as app:
+            self.assertTrue(self._pump_until(app, lambda: app._worker_state == "running"))
+            self.assertEqual(
+                HighResolutionCamera.init_records,
+                [(0, CAMERA_REQUEST_WIDTH, CAMERA_REQUEST_HEIGHT, 30.0)],
+            )
+            self.assertEqual(
+                (CAMERA_REQUEST_WIDTH, CAMERA_REQUEST_HEIGHT),
+                (1280, 720),
+            )
+
+            app._change_background_mode("original")
+            app._request_capture()
+            self.assertTrue(
+                self._pump_until(
+                    app,
+                    lambda: app._last_photo_path is not None
+                    and not app._capture_pending,
+                )
+            )
+            assert app._last_photo_path is not None
+            saved = cv2.imread(str(app._last_photo_path), cv2.IMREAD_COLOR)
+            self.assertIsNotNone(saved)
+            assert saved is not None
+            self.assertEqual(saved.shape, (720, 1280, 3))
+            hint = app.hint_var.get()
+            self.assertIn("1280", hint)
+            self.assertIn("720", hint)
+
+    def test_non_16_9_camera_frame_is_center_cropped_for_capture(self) -> None:
+        frame = np.full((960, 1280, 3), (0, 0, 255), dtype=np.uint8)
+        frame[120:840, :, :] = (0, 255, 0)
+        green = np.array([0, 255, 0], dtype=np.uint8)
+
+        class FourThreeCamera(RecordingFakeCameraReader):
+            frame_bgr = frame
+            init_records = []
+
+        with self._create_app(camera_class=FourThreeCamera) as app:
+            self.assertTrue(self._pump_until(app, lambda: app._worker_state == "running"))
+            app._change_background_mode("original")
+            self.assertTrue(
+                self._pump_until(
+                    app,
+                    lambda: self._preview_center_matches(app, green),
+                )
+            )
+            app._request_capture()
+            self.assertTrue(
+                self._pump_until(
+                    app,
+                    lambda: app._last_photo_path is not None
+                    and not app._capture_pending,
+                )
+            )
+            assert app._last_photo_path is not None
+            saved = cv2.imread(str(app._last_photo_path), cv2.IMREAD_COLOR)
+            assert saved is not None
+            self.assertEqual(saved.shape, (720, 1280, 3))
+            np.testing.assert_array_equal(saved[2, 2], green)
+            np.testing.assert_array_equal(saved[-3, -3], green)
+
+    def test_low_resolution_camera_frame_is_scaled_to_at_least_960x540(self) -> None:
+        frame = np.full((480, 640, 3), (0, 0, 255), dtype=np.uint8)
+        frame[60:420, :, :] = (0, 255, 0)
+        green = np.array([0, 255, 0], dtype=np.uint8)
+
+        class LowResolutionCamera(RecordingFakeCameraReader):
+            frame_bgr = frame
+            init_records = []
+
+        with self._create_app(camera_class=LowResolutionCamera) as app:
+            self.assertTrue(self._pump_until(app, lambda: app._worker_state == "running"))
+            app._change_background_mode("original")
+            self.assertTrue(
+                self._pump_until(
+                    app,
+                    lambda: self._preview_center_matches(app, green),
+                )
+            )
+            app._request_capture()
+            self.assertTrue(
+                self._pump_until(
+                    app,
+                    lambda: app._last_photo_path is not None
+                    and not app._capture_pending,
+                )
+            )
+            assert app._last_photo_path is not None
+            saved = cv2.imread(str(app._last_photo_path), cv2.IMREAD_COLOR)
+            assert saved is not None
+            self.assertEqual(saved.shape, (540, 960, 3))
+            np.testing.assert_array_equal(saved[5, 5], green)
+            np.testing.assert_array_equal(saved[-6, -6], green)
+
+    def test_capture_render_and_save_failures_do_not_trigger_feedback(self) -> None:
+        with self._create_app() as app:
+            sound = FakeShutterSoundPlayer()
+            app._shutter_sound = sound
+            flash_triggers: list[bool] = []
+            app._trigger_capture_flash = lambda: flash_triggers.append(True)
+            self.assertTrue(self._pump_until(app, lambda: app._worker_state == "running"))
+            initial_photo_count = app._photo_count
+
+            def fail_save(_frame: np.ndarray):
+                raise OSError("disk full")
+
+            app._photo_store.save = fail_save  # type: ignore[method-assign]
+            with patch("studio.m1_app.messagebox.showerror") as showerror:
+                self.assertTrue(app._request_capture())
+                self.assertTrue(
+                    self._pump_until(
+                        app,
+                        lambda: not app._capture_pending
+                        and showerror.call_count >= 1,
+                    )
+                )
+            self.assertEqual(sound.play_calls, 0)
+            self.assertEqual(flash_triggers, [])
+            self.assertFalse(app._flash_active)
+            self.assertEqual(app._photo_count, initial_photo_count)
+            self.assertEqual(app._worker_state, "running")
+
+            with (
+                patch(
+                    "studio.m1_renderer.StudioRenderer.render_capture",
+                    side_effect=RuntimeError("capture render failed"),
+                ),
+                patch("studio.m1_app.messagebox.showerror") as showerror,
+            ):
+                self.assertTrue(app._request_capture())
+                self.assertTrue(
+                    self._pump_until(
+                        app,
+                        lambda: not app._capture_pending
+                        and showerror.call_count >= 1,
+                    )
+                )
+            self.assertEqual(sound.play_calls, 0)
+            self.assertEqual(flash_triggers, [])
+            self.assertFalse(app._flash_active)
+            self.assertEqual(app._photo_count, initial_photo_count)
+            self.assertEqual(app._worker_state, "running")
 
     def test_shutter_and_flash_feedback_only_run_after_successful_save(self) -> None:
         with self._create_app(idle=True) as app:
