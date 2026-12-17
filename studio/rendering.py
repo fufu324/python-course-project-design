@@ -18,6 +18,14 @@ SCALE_TREND_MIN_RATE = 0.036
 SCALE_FAST_TIME_CONSTANT = 0.055
 SCALE_FAST_MAX_ALPHA = 0.85
 SCALE_FAST_HOLD_SECONDS = 0.20
+MASK_FALLBACK_MAX_ANALYSIS_WIDTH = 320
+MASK_FALLBACK_HEAD_WIDTH_EYE_RATIO = 2.35
+MASK_FALLBACK_TOP_OVERLAP = 0.20
+HAT_YAW_OFFSET_RATIO = 1.65
+HAT_YAW_OFFSET_LIMIT = 0.95
+HAT_WIDTH_YAW_FLOOR = 0.88
+HAT_CENTER_PITCH_FLOOR = 0.86
+HAT_HEIGHT_PITCH_FLOOR = 0.90
 
 
 def resize_cover(image: np.ndarray, width: int, height: int) -> np.ndarray:
@@ -410,6 +418,175 @@ def _wrap_angle(angle: float) -> float:
     return (angle + math.pi) % (2.0 * math.pi) - math.pi
 
 
+@dataclass(frozen=True)
+class HeadMaskAnchor:
+    """Normalized head-top anchor estimated from a person segmentation mask."""
+
+    center_x: float
+    top_y: float
+    head_width: float
+    frame_aspect: float
+
+
+def estimate_head_mask_anchor(
+    selfie_mask: np.ndarray | None,
+    center: tuple[float, float] | None = None,
+    *,
+    last_eye_distance: float | None = None,
+    threshold: float = 0.5,
+) -> HeadMaskAnchor | None:
+    """Estimate a hat anchor from the top of the tracked person's mask silhouette."""
+    if selfie_mask is None:
+        return None
+    candidate = np.asarray(selfie_mask, dtype=np.float32)
+    if candidate.ndim == 3:
+        candidate = candidate[:, :, 0]
+    if candidate.ndim != 2 or candidate.size == 0:
+        return None
+    height, width = candidate.shape
+    if width < 8 or height < 8:
+        return None
+    clipped = np.clip(candidate, 0.0, 1.0)
+    frame_aspect = width / float(height)
+    if width > MASK_FALLBACK_MAX_ANALYSIS_WIDTH:
+        analysis_width = MASK_FALLBACK_MAX_ANALYSIS_WIDTH
+        analysis_height = max(8, int(round(height * analysis_width / width)))
+        analysis = cv2.resize(
+            clipped, (analysis_width, analysis_height), interpolation=cv2.INTER_AREA
+        )
+    else:
+        analysis = clipped
+        analysis_width = width
+        analysis_height = height
+
+    threshold_value = float(np.clip(threshold, 0.05, 0.95))
+    binary = (analysis >= threshold_value).astype(np.uint8)
+    close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    bridged = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, close_kernel)
+    component_count, labels, stats, _ = cv2.connectedComponentsWithStats(
+        bridged, connectivity=8
+    )
+    if component_count <= 1:
+        return None
+    min_area = max(12, int(analysis_width * analysis_height * 0.001))
+
+    if center is None:
+        center_x_norm, center_y_norm = 0.5, 0.45
+    else:
+        center_x_norm = float(np.clip(center[0], 0.0, 1.0))
+        center_y_norm = float(np.clip(center[1], 0.0, 1.0))
+    center_x_px = min(
+        analysis_width - 1, max(0, int(round(center_x_norm * analysis_width)))
+    )
+    center_y_px = min(
+        analysis_height - 1, max(0, int(round(center_y_norm * analysis_height)))
+    )
+
+    selected_label = 0
+    for dy_ratio in (0.0, 0.03, 0.08, 0.15):
+        probe_y = min(
+            analysis_height - 1,
+            center_y_px + int(round(analysis_height * dy_ratio)),
+        )
+        for dx_ratio in (0.0, -0.04, 0.04, -0.08, 0.08):
+            probe_x = min(
+                analysis_width - 1,
+                max(0, center_x_px + int(round(analysis_width * dx_ratio))),
+            )
+            label = int(labels[probe_y, probe_x])
+            if label > 0 and int(stats[label, cv2.CC_STAT_AREA]) >= min_area:
+                selected_label = label
+                break
+        if selected_label > 0:
+            break
+
+    if selected_label == 0:
+        best_distance = math.inf
+        for label in range(1, component_count):
+            if int(stats[label, cv2.CC_STAT_AREA]) < min_area:
+                continue
+            x, y, component_width, component_height = (
+                int(value) for value in stats[label, :4]
+            )
+            dx = max(x - center_x_px, 0, center_x_px - (x + component_width - 1))
+            dy = max(y - center_y_px, 0, center_y_px - (y + component_height - 1))
+            distance = math.hypot(dx, dy)
+            if distance < best_distance:
+                best_distance = distance
+                selected_label = label
+        if selected_label == 0 or best_distance > analysis_width * 0.08:
+            return None
+
+    component = labels == selected_label
+    band_half = 0.18
+    if (
+        last_eye_distance is not None
+        and math.isfinite(last_eye_distance)
+        and last_eye_distance > 0.0
+    ):
+        band_half = float(np.clip(last_eye_distance * 2.4, 0.12, 0.26))
+    band_left = max(0, int(round((center_x_norm - band_half) * analysis_width)))
+    band_right = min(
+        analysis_width, int(round((center_x_norm + band_half) * analysis_width))
+    )
+    if band_right <= band_left:
+        return None
+    band = component[:, band_left:band_right]
+    rows = np.where(band.any(axis=1))[0]
+    if rows.size == 0:
+        return None
+    top_row = int(rows[0])
+    if top_row >= analysis_height - 4:
+        return None
+    if center_y_px - top_row > int(analysis_height * 0.75):
+        return None
+
+    top_band_end = min(
+        analysis_height, top_row + max(2, int(round(analysis_height * 0.02)))
+    )
+    top_columns = np.where(band[top_row:top_band_end, :].any(axis=0))[0]
+    if top_columns.size == 0:
+        return None
+    top_center_x = band_left + 0.5 * (
+        float(top_columns[0]) + float(top_columns[-1])
+    )
+
+    width_row = min(
+        analysis_height - 1,
+        top_row + max(2, int(round(analysis_height * 0.07))),
+    )
+    line = component[width_row, band_left:band_right]
+    line_indices = np.where(line)[0]
+    if line_indices.size == 0:
+        return None
+    runs: list[tuple[int, int]] = []
+    run_start = int(line_indices[0])
+    previous = run_start
+    for value in line_indices[1:]:
+        index = int(value)
+        if index != previous + 1:
+            runs.append((run_start, previous))
+            run_start = index
+        previous = index
+    runs.append((run_start, previous))
+
+    def run_midpoint(run: tuple[int, int]) -> float:
+        return band_left + 0.5 * (float(run[0]) + float(run[1]))
+
+    best_run = min(runs, key=lambda run: abs(run_midpoint(run) - top_center_x))
+    head_width = (best_run[1] - best_run[0] + 1) / float(analysis_width)
+    if head_width < 0.03:
+        return None
+    head_width = min(head_width, 0.55)
+    center_x = (run_midpoint(best_run) + top_center_x) * 0.5 / analysis_width
+    return HeadMaskAnchor(
+        center_x=float(np.clip(center_x, 0.0, 1.0)),
+        top_y=top_row / float(analysis_height),
+        head_width=head_width,
+        frame_aspect=frame_aspect,
+    )
+
+
 class AccessoryOverlay:
     """Warp and blend a transparent accessory using stable eye anchors."""
 
@@ -417,6 +594,7 @@ class AccessoryOverlay:
         self,
         image_path: str | Path,
         *,
+        category: str = "glasses",
         width_to_eye_distance: float = 2.2,
         offset_x_eye_ratio: float = 0.0,
         offset_y_eye_ratio: float = 0.0,
@@ -450,9 +628,50 @@ class AccessoryOverlay:
         self.image = np.ascontiguousarray(image)
         self.image_width = int(self.image.shape[1])
         self.image_height = int(self.image.shape[0])
+        self.category = str(category).strip().lower() or "glasses"
+        self.is_hat_overlay = self.category == "hat"
         self.width_to_eye_distance = float(width_to_eye_distance)
         self.offset_x_eye_ratio = float(offset_x_eye_ratio)
         self.offset_y_eye_ratio = float(offset_y_eye_ratio)
+        alpha_rows = np.where(self.image[:, :, 3] > 32)[0]
+        if alpha_rows.size:
+            visible_bottom = (
+                float(alpha_rows.max()) + 1.0 - self.image_height * 0.5
+            )
+            self.visible_bottom_eye_ratio = (
+                visible_bottom / float(self.image_width) * self.width_to_eye_distance
+            )
+        else:
+            self.visible_bottom_eye_ratio = 0.0
+        self.visible_center_x = self.image_width * 0.5
+        self.visible_center_y = self.image_height * 0.5
+        self.hat_half_height_eye_ratio = 0.0
+        if alpha_rows.size:
+            alpha_columns = np.where(np.any(self.image[:, :, 3] > 32, axis=0))[0]
+            if alpha_columns.size:
+                visible_left = float(alpha_columns.min())
+                visible_right = float(alpha_columns.max()) + 1.0
+                visible_top = float(alpha_rows.min())
+                visible_bottom_px = float(alpha_rows.max()) + 1.0
+                self.visible_center_x = (visible_left + visible_right) * 0.5
+                self.visible_center_y = (visible_top + visible_bottom_px) * 0.5
+                self.hat_half_height_eye_ratio = (
+                    (visible_bottom_px - visible_top) * 0.5
+                    / float(self.image_width)
+                    * self.width_to_eye_distance
+                )
+        if self.is_hat_overlay:
+            self.mask_fallback_eye_top_ratio = max(
+                0.80,
+                MASK_FALLBACK_TOP_OVERLAP
+                + max(0.60, -self.offset_y_eye_ratio - self.hat_half_height_eye_ratio),
+            )
+        else:
+            self.mask_fallback_eye_top_ratio = max(
+                0.80,
+                MASK_FALLBACK_TOP_OVERLAP
+                - (self.offset_y_eye_ratio + self.visible_bottom_eye_ratio),
+            )
         self.smoothing_time_constant = max(0.001, float(smoothing_time_constant))
         self.scale_smoothing_time_constant = max(0.001, float(scale_smoothing_time_constant))
         self.scale_deadband = float(np.clip(scale_deadband, 0.0, 0.2))
@@ -533,6 +752,54 @@ class AccessoryOverlay:
         face_transform: np.ndarray | None = None,
     ) -> OverlayPose | None:
         raw_pose = self._pose_from_landmarks(landmarks, face_transform)
+        return self._apply_raw_pose(raw_pose, now)
+
+    def update_from_mask_anchor(
+        self,
+        anchor: HeadMaskAnchor,
+        now: float,
+    ) -> OverlayPose | None:
+        if not self.is_hat_overlay:
+            return None
+        raw_pose = self._pose_from_mask_anchor(anchor)
+        if raw_pose is None:
+            return None
+        return self._apply_raw_pose(raw_pose, now)
+
+    def _pose_from_mask_anchor(self, anchor: HeadMaskAnchor) -> OverlayPose | None:
+        if anchor.head_width <= 1e-4 or anchor.frame_aspect <= 0.0:
+            return None
+        eye_distance = float(
+            np.clip(
+                anchor.head_width / MASK_FALLBACK_HEAD_WIDTH_EYE_RATIO,
+                0.015,
+                0.5,
+            )
+        )
+        center_y = anchor.top_y + (
+            self.mask_fallback_eye_top_ratio * eye_distance * anchor.frame_aspect
+        )
+        if center_y <= 0.0 or center_y >= 1.0:
+            return None
+        angle = self._smoothed_angle if self._smoothed_center is not None else 0.0
+        half_x = 0.5 * eye_distance * math.cos(angle)
+        half_y = 0.5 * eye_distance * math.sin(angle)
+        return OverlayPose(
+            float(anchor.center_x - half_x),
+            float(center_y - half_y),
+            float(anchor.center_x + half_x),
+            float(center_y + half_y),
+            1.0,
+            0.0,
+            0.0,
+            self._smoothed_depth,
+        )
+
+    def _apply_raw_pose(
+        self,
+        raw_pose: OverlayPose | None,
+        now: float,
+    ) -> OverlayPose | None:
         if raw_pose is not None:
             raw_center = np.array(raw_pose.center, dtype=np.float64)
             raw_distance = float(raw_pose.eye_distance)
@@ -737,6 +1004,8 @@ class AccessoryOverlay:
         return yaw, pitch, depth
 
     def transform_matrix(self, pose: OverlayPose, frame_width: int, frame_height: int) -> np.ndarray:
+        if self.is_hat_overlay:
+            return self._hat_transform_matrix(pose)
         return self._layer_transform_matrix(
             pose,
             self.image_width,
@@ -744,6 +1013,75 @@ class AccessoryOverlay:
             self.width_to_eye_distance,
             self.offset_x_eye_ratio,
             self.offset_y_eye_ratio,
+        )
+
+    def _hat_transform_matrix(self, pose: OverlayPose) -> np.ndarray:
+        """Build a mature 2D try-on transform without perspective distortion."""
+        if pose.eye_distance <= 0.0:
+            raise ValueError("Overlay pose has zero eye distance")
+        if self.width_to_eye_distance <= 0.0:
+            raise ValueError("width_to_eye_distance must be positive")
+
+        distance = pose.eye_distance
+        eye_dx = pose.eye_b_x - pose.eye_a_x
+        eye_dy = pose.eye_b_y - pose.eye_a_y
+        right = np.array([eye_dx, eye_dy], dtype=np.float64) / distance
+        up = np.array([right[1], -right[0]], dtype=np.float64)
+        eye_center = np.array(pose.center, dtype=np.float64)
+
+        yaw = float(pose.yaw_radians)
+        pitch = float(pose.pitch_radians)
+        yaw_shift = float(
+            np.clip(
+                -HAT_YAW_OFFSET_RATIO * math.sin(yaw),
+                -HAT_YAW_OFFSET_LIMIT,
+                HAT_YAW_OFFSET_LIMIT,
+            )
+        )
+        cos_pitch = abs(math.cos(pitch))
+        cos_yaw = abs(math.cos(yaw))
+        vertical_factor = HAT_CENTER_PITCH_FLOOR + (
+            1.0 - HAT_CENTER_PITCH_FLOOR
+        ) * cos_pitch
+        horizontal_scale = HAT_WIDTH_YAW_FLOOR + (
+            1.0 - HAT_WIDTH_YAW_FLOOR
+        ) * cos_yaw
+        vertical_scale = HAT_HEIGHT_PITCH_FLOOR + (
+            1.0 - HAT_HEIGHT_PITCH_FLOOR
+        ) * cos_pitch
+        center_up = -float(self.offset_y_eye_ratio)
+        center_right = float(self.offset_x_eye_ratio) + yaw_shift
+        destination_center = (
+            eye_center
+            + right * (center_right * distance)
+            + up * (center_up * distance * vertical_factor)
+        )
+
+        angle = math.atan2(eye_dy, eye_dx)
+        cosine = math.cos(angle)
+        sine = math.sin(angle)
+        scale_x = (
+            self.width_to_eye_distance * horizontal_scale * distance / self.image_width
+        )
+        scale_y = scale_x * vertical_scale
+        linear = np.array(
+            [
+                [cosine * scale_x, -sine * scale_y],
+                [sine * scale_x, cosine * scale_y],
+            ],
+            dtype=np.float64,
+        )
+        source_anchor = np.array(
+            [self.visible_center_x, self.visible_center_y], dtype=np.float64
+        )
+        translation = destination_center - linear @ source_anchor
+        return np.array(
+            [
+                [linear[0, 0], linear[0, 1], translation[0]],
+                [linear[1, 0], linear[1, 1], translation[1]],
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
         )
 
     def decoration_transform_matrix(
@@ -814,16 +1152,19 @@ class AccessoryOverlay:
             eye_progress = (
                 projected_x - projected_left_eye[0]
             ) / projected_eye_span
-            return [
+            screen_x = (
                 pose.eye_a_x
                 + eye_progress * (pose.eye_b_x - pose.eye_a_x)
                 + projected_up * distance * up_x
-                + offset_x,
+                + offset_x
+            )
+            screen_y = (
                 pose.eye_a_y
                 + eye_progress * (pose.eye_b_y - pose.eye_a_y)
                 + projected_up * distance * up_y
-                + offset_y,
-            ]
+                + offset_y
+            )
+            return [screen_x, screen_y]
 
         source_corners = np.array(
             [
@@ -949,6 +1290,29 @@ class AccessoryOverlay:
         return x_min, y_min, x_max, y_max
 
 
+BANK_DUPLICATE_MAX_CENTER_DISTANCE_RATIO = 0.85
+BANK_DUPLICATE_MIN_SCALE_RATIO = 0.72
+
+
+def _poses_belong_to_same_face(first: OverlayPose, second: OverlayPose) -> bool:
+    first_distance = first.eye_distance
+    second_distance = second.eye_distance
+    if first_distance <= 1e-6 or second_distance <= 1e-6:
+        return False
+    scale_ratio = min(first_distance, second_distance) / max(
+        first_distance, second_distance
+    )
+    if scale_ratio < BANK_DUPLICATE_MIN_SCALE_RATIO:
+        return False
+    center_distance = math.hypot(
+        first.center[0] - second.center[0],
+        first.center[1] - second.center[1],
+    )
+    return center_distance <= (
+        BANK_DUPLICATE_MAX_CENTER_DISTANCE_RATIO * min(first_distance, second_distance)
+    )
+
+
 class AccessoryOverlayBank:
     """Track several faces independently so multi-person glasses do not swap."""
 
@@ -966,6 +1330,7 @@ class AccessoryOverlayBank:
         self._overlays = [
             AccessoryOverlay(image_path, **options) for _ in range(self.max_wearers)
         ]
+        self._enable_mask_fallback = self._overlays[0].is_hat_overlay
         self._centers: list[tuple[float, float] | None] = [None] * self.max_wearers
         self._last_seen: list[float | None] = [None] * self.max_wearers
 
@@ -979,11 +1344,17 @@ class AccessoryOverlayBank:
         self,
         faces: Sequence[tuple[np.ndarray, np.ndarray | None]],
         now: float,
+        selfie_mask: np.ndarray | None = None,
     ) -> tuple[OverlayPose, ...]:
         observations: list[tuple[OverlayPose, np.ndarray, np.ndarray | None]] = []
         for landmarks, transform in faces:
             raw_pose = self._overlays[0]._pose_from_landmarks(landmarks, transform)
             if raw_pose is not None:
+                if any(
+                    _poses_belong_to_same_face(raw_pose, existing_pose)
+                    for existing_pose, _existing_landmarks, _existing_transform in observations
+                ):
+                    continue
                 observations.append((raw_pose, landmarks, transform))
 
         assignments: list[int | None] = [None] * self.max_wearers
@@ -1042,6 +1413,37 @@ class AccessoryOverlayBank:
             used_slots.add(slot)
 
         poses: list[OverlayPose] = []
+        mask_fallback_slot: int | None = None
+        mask_fallback_anchor: HeadMaskAnchor | None = None
+        if self._enable_mask_fallback and selfie_mask is not None:
+            fallback_candidates = sorted(
+                (
+                    (last_seen, slot)
+                    for slot, last_seen in enumerate(self._last_seen)
+                    if assignments[slot] is None
+                    and self._centers[slot] is not None
+                    and last_seen is not None
+                    and now - last_seen <= self._overlays[slot].reset_after_seconds
+                ),
+                reverse=True,
+            )
+            for _last_seen, candidate_slot in fallback_candidates:
+                candidate_overlay = self._overlays[candidate_slot]
+                last_eye_distance = (
+                    candidate_overlay._smoothed_distance
+                    if candidate_overlay._smoothed_distance > 0.0
+                    else None
+                )
+                anchor = estimate_head_mask_anchor(
+                    selfie_mask,
+                    self._centers[candidate_slot],
+                    last_eye_distance=last_eye_distance,
+                )
+                if anchor is not None:
+                    mask_fallback_slot = candidate_slot
+                    mask_fallback_anchor = anchor
+                    break
+
         for slot, overlay in enumerate(self._overlays):
             detection_index = assignments[slot]
             if detection_index is not None:
@@ -1052,6 +1454,12 @@ class AccessoryOverlayBank:
                     self._centers[slot] = raw_pose.center
                     self._last_seen[slot] = now
             else:
+                if mask_fallback_slot == slot and mask_fallback_anchor is not None:
+                    pose = overlay.update_from_mask_anchor(mask_fallback_anchor, now)
+                    if pose is not None:
+                        poses.append(pose)
+                        self._last_seen[slot] = now
+                        continue
                 pose = overlay.update(None, now)
                 if pose is not None:
                     poses.append(pose)

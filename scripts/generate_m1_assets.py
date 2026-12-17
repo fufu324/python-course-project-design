@@ -1,4 +1,4 @@
-"""Generate original M1 backgrounds and transparent AR eyewear assets."""
+"""Generate original backgrounds and transparent AR assets for M0-M2."""
 
 from __future__ import annotations
 
@@ -772,6 +772,406 @@ def make_cat_eye_glasses() -> None:
     _save_supersampled(image, ACCESSORY_DIR / "cat_eye_glasses.png")
 
 
+def _sparkle_points(
+    cx: float,
+    cy: float,
+    outer: float,
+    inner: float,
+    points: int = 4,
+    rotation: float = -90.0,
+) -> list[tuple[float, float]]:
+    vertices: list[tuple[float, float]] = []
+    for index in range(points * 2):
+        angle = math.radians(rotation + index * 180.0 / points)
+        radius = outer if index % 2 == 0 else inner
+        vertices.append((cx + math.cos(angle) * radius, cy + math.sin(angle) * radius))
+    return vertices
+
+
+def make_aviator_glasses() -> None:
+    """Create a gold double-bridge aviator frame with tinted teardrop lenses."""
+    scale = 4
+    logical_width, logical_height = ACCESSORY_SIZE
+    width, height = logical_width * scale, logical_height * scale
+
+    def s(points: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+        return [(int(round(x * scale)), int(round(y * scale))) for x, y in points]
+
+    left_lens = _curved_polygon(
+        (
+            ((150, 224), (218, 160), (368, 160), (408, 222)),
+            ((408, 222), (442, 285), (411, 372), (326, 420)),
+            ((326, 420), (244, 432), (176, 370), (150, 224)),
+        ),
+        steps=18,
+    )
+    right_lens = _mirror_x(left_lens, logical_width)
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+
+    lens_mask = Image.new("L", (width, height), 0)
+    mask_draw = ImageDraw.Draw(lens_mask)
+    for polygon in (left_lens, right_lens):
+        mask_draw.polygon(s(polygon), fill=255)
+    tint = _gradient_mask(
+        (width, height),
+        lens_mask,
+        (122, 86, 52, 108),
+        (53, 82, 78, 74),
+    )
+    image = Image.alpha_composite(image, tint)
+    image = _add_lens_reflection(
+        image,
+        lens_mask,
+        scale,
+        (
+            ([(178, 206), (228, 180), (258, 392), (208, 376)], (255, 247, 224, 38)),
+            ([(258, 176), (282, 172), (316, 400), (292, 408)], (255, 255, 255, 18)),
+            ([(766, 206), (816, 180), (846, 392), (796, 376)], (255, 247, 224, 38)),
+            ([(846, 176), (870, 172), (904, 400), (880, 408)], (255, 255, 255, 18)),
+        ),
+    )
+
+    draw = ImageDraw.Draw(image)
+    dark_gold = (83, 55, 18, 255)
+    gold = (171, 123, 44, 255)
+    highlight = (235, 197, 110, 235)
+    for polygon in (left_lens, right_lens):
+        closed = s(polygon + [polygon[0]])
+        draw.line(closed, fill=dark_gold, width=18 * scale, joint="curve")
+        draw.line(closed, fill=gold, width=12 * scale, joint="curve")
+        draw.line(s(polygon + [polygon[0]]), fill=highlight, width=3 * scale, joint="curve")
+
+    bridge = _quadratic_curve((442, 184), (512, 158), (582, 184), 32)
+    nose_bridge = _quadratic_curve((474, 216), (512, 190), (550, 216), 24)
+    for curve, thickness in ((bridge, 10), (nose_bridge, 7)):
+        draw.line(s(curve), fill=dark_gold, width=(thickness + 4) * scale, joint="curve")
+        draw.line(s(curve), fill=gold, width=thickness * scale, joint="curve")
+        draw.line(s(curve), fill=highlight, width=max(1, thickness // 4) * scale, joint="curve")
+
+    for points in (
+        [(156, 226), (98, 218), (44, 212), (22, 214)],
+        [(868, 226), (926, 218), (980, 212), (1002, 214)],
+    ):
+        draw.line(s(points), fill=dark_gold, width=13 * scale, joint="curve")
+        draw.line(s(points), fill=gold, width=8 * scale, joint="curve")
+    for cx, cy in ((151, 222), (873, 222)):
+        draw.ellipse(
+            ((cx - 10) * scale, (cy - 10) * scale, (cx + 10) * scale, (cy + 10) * scale),
+            fill=gold,
+        )
+        draw.ellipse(
+            ((cx - 4) * scale, (cy - 4) * scale, (cx + 4) * scale, (cy + 4) * scale),
+            fill=dark_gold,
+        )
+
+    for cable, cx, angle in (
+        ([(486, 222), (480, 248), (478, 266)], 478, -9.0),
+        ([(538, 222), (544, 248), (546, 266)], 546, 9.0),
+    ):
+        draw.line(s(cable), fill=(126, 97, 50, 195), width=3 * scale, joint="curve")
+        pad = _rotated_ellipse_points(cx, 278, 8, 16, angle)
+        draw.polygon(s(pad), fill=(226, 195, 130, 95))
+        draw.line(s(pad + [pad[0]]), fill=(132, 99, 52, 185), width=2 * scale)
+
+    _save_supersampled(image, ACCESSORY_DIR / "aviator_glasses.png")
+
+
+def make_party_hat() -> None:
+    """Create a transparent coral-striped party cone hat with a soft pompom."""
+    scale = 3
+    logical_size = (900, 820)
+    width, height = logical_size[0] * scale, logical_size[1] * scale
+
+    def s(points: Iterable[tuple[float, float]]) -> list[tuple[int, int]]:
+        return [(int(round(x * scale)), int(round(y * scale))) for x, y in points]
+
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    cone_mask = Image.new("L", (width, height), 0)
+    cone_points = _curved_polygon(
+        (
+            ((450, 128), (430, 190), (270, 470), (176, 628)),
+            ((176, 628), (330, 662), (570, 662), (724, 628)),
+            ((724, 628), (630, 470), (470, 190), (450, 128)),
+        ),
+        steps=20,
+    )
+    ImageDraw.Draw(cone_mask).polygon(s(cone_points), fill=255)
+    cone = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    cone_draw = ImageDraw.Draw(cone)
+    for y in range(height):
+        t = y / max(1, height - 1)
+        cone_draw.line(
+            (0, y, width, y),
+            fill=(int(231 - 34 * t), int(105 - 28 * t), int(79 - 20 * t), 255),
+        )
+    image.paste(cone, (0, 0), cone_mask)
+    stripes = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    stripe_draw = ImageDraw.Draw(stripes)
+    for start_x in range(-600, 500, 210):
+        stripe_draw.polygon(
+            s(
+                [
+                    (start_x, 760),
+                    (start_x + 78, 760),
+                    (start_x + 690, 80),
+                    (start_x + 612, 80),
+                ]
+            ),
+            fill=(255, 235, 198, 225),
+        )
+    stripe_mask = ImageChops.multiply(stripes.getchannel("A"), cone_mask)
+    image.paste(stripes, (0, 0), stripe_mask)
+
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle(
+        (148 * scale, 592 * scale, 752 * scale, 676 * scale),
+        radius=38 * scale,
+        fill=(191, 65, 56, 255),
+        outline=(117, 37, 35, 235),
+        width=7 * scale,
+    )
+    draw.rounded_rectangle(
+        (172 * scale, 609 * scale, 728 * scale, 636 * scale),
+        radius=13 * scale,
+        fill=(255, 229, 189, 225),
+    )
+    draw.line(s([(176, 654), (724, 654)]), fill=(104, 33, 32, 95), width=3 * scale)
+
+    for angle in range(0, 360, 30):
+        rad = math.radians(angle)
+        px = 450 + math.cos(rad) * 57
+        py = 123 + math.sin(rad) * 57
+        draw.ellipse(
+            ((px - 34) * scale, (py - 34) * scale, (px + 34) * scale, (py + 34) * scale),
+            fill=(255, 226, 188, 238),
+            outline=(173, 105, 79, 130),
+            width=3 * scale,
+        )
+    draw.ellipse(
+        (392 * scale, 65 * scale, 508 * scale, 181 * scale),
+        fill=(255, 240, 212, 252),
+        outline=(184, 120, 88, 145),
+        width=4 * scale,
+    )
+    draw.arc(
+        (408 * scale, 80 * scale, 478 * scale, 148 * scale),
+        start=196,
+        end=286,
+        fill=(255, 255, 247, 205),
+        width=5 * scale,
+    )
+    _save_supersampled(image, ACCESSORY_DIR / "party_hat.png", logical_size)
+
+
+def make_beret_hat() -> None:
+    """Create a soft teal beret with a warm band and small top stem."""
+    scale = 3
+    logical_size = (960, 540)
+    width, height = logical_size[0] * scale, logical_size[1] * scale
+
+    def s(points: Iterable[tuple[float, float]]) -> list[tuple[int, int]]:
+        return [(int(round(x * scale)), int(round(y * scale))) for x, y in points]
+
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    body = _curved_polygon(
+        (
+            ((140, 316), (178, 168), (376, 92), (572, 98)),
+            ((572, 98), (770, 104), (894, 204), (866, 338)),
+            ((866, 338), (812, 402), (590, 426), (394, 414)),
+            ((394, 414), (250, 404), (154, 376), (140, 316)),
+        ),
+        steps=20,
+    )
+    body_mask = Image.new("L", (width, height), 0)
+    ImageDraw.Draw(body_mask).polygon(s(body), fill=255)
+    body_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    body_draw = ImageDraw.Draw(body_layer)
+    for y in range(height):
+        t = y / max(1, height - 1)
+        body_draw.line(
+            (0, y, width, y),
+            fill=(int(54 + 28 * t), int(116 - 18 * t), int(105 - 22 * t), 255),
+        )
+    image.paste(body_layer, (0, 0), body_mask)
+    draw = ImageDraw.Draw(image)
+    draw.line(s(body + [body[0]]), fill=(31, 68, 64, 238), width=7 * scale, joint="curve")
+    draw.arc(
+        (226 * scale, 146 * scale, 628 * scale, 362 * scale),
+        start=198,
+        end=270,
+        fill=(158, 202, 185, 105),
+        width=15 * scale,
+    )
+    draw.arc(
+        (302 * scale, 182 * scale, 656 * scale, 370 * scale),
+        start=208,
+        end=262,
+        fill=(211, 236, 224, 60),
+        width=8 * scale,
+    )
+    draw.rounded_rectangle(
+        (246 * scale, 336 * scale, 732 * scale, 412 * scale),
+        radius=33 * scale,
+        fill=(30, 64, 61, 245),
+    )
+    draw.rounded_rectangle(
+        (268 * scale, 346 * scale, 710 * scale, 364 * scale),
+        radius=9 * scale,
+        fill=(214, 161, 91, 210),
+    )
+    draw.ellipse(
+        (610 * scale, 74 * scale, 642 * scale, 132 * scale),
+        fill=(43, 86, 78, 255),
+        outline=(28, 60, 57, 220),
+        width=4 * scale,
+    )
+    _save_supersampled(image, ACCESSORY_DIR / "beret_hat.png", logical_size)
+
+
+def make_sparkle_sticker() -> None:
+    """Create a sparse star-and-dot halo that leaves the central face transparent."""
+    scale = 3
+    logical_size = (1000, 1000)
+    width, height = logical_size[0] * scale, logical_size[1] * scale
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+
+    def s(points: Iterable[tuple[float, float]]) -> list[tuple[int, int]]:
+        return [(int(round(x * scale)), int(round(y * scale))) for x, y in points]
+
+    for radius, alpha, start, end in (
+        (382, 120, 196, 338),
+        (432, 175, 28, 164),
+        (410, 105, 64, 292),
+    ):
+        box = (
+            (500 - radius) * scale,
+            (500 - radius) * scale,
+            (500 + radius) * scale,
+            (500 + radius) * scale,
+        )
+        draw.arc(box, start=start, end=end, fill=(245, 207, 119, alpha), width=8 * scale)
+        draw.arc(box, start=end + 12, end=start + 360, fill=(255, 244, 217, max(40, alpha - 45)), width=3 * scale)
+
+    rng = random.Random(20261216)
+    palette = (
+        (255, 224, 143, 250),
+        (255, 244, 214, 246),
+        (235, 117, 93, 242),
+        (112, 190, 176, 238),
+        (244, 170, 186, 242),
+    )
+    for index in range(26):
+        angle = math.radians(index * 360.0 / 26.0 + rng.uniform(-7.0, 7.0))
+        radius = rng.uniform(372, 468)
+        cx = 500 + math.cos(angle) * radius
+        cy = 500 + math.sin(angle) * radius
+        outer = rng.uniform(18, 38) if index % 3 == 0 else rng.uniform(10, 20)
+        inner = outer * (0.24 if index % 3 != 0 else 0.30)
+        color = palette[index % len(palette)]
+        draw.polygon(
+            s(_sparkle_points(cx + 3, cy + 4, outer, inner, 4, -90 + index * 5)),
+            fill=(36, 35, 33, 85),
+        )
+        draw.polygon(
+            s(_sparkle_points(cx, cy, outer, inner, 4, -90 + index * 5)),
+            fill=color,
+        )
+    for index in range(22):
+        angle = math.radians(index * 360.0 / 22.0 + 8.0)
+        radius = 352 if index % 2 == 0 else 474
+        cx = 500 + math.cos(angle) * radius
+        cy = 500 + math.sin(angle) * radius
+        dot = 7 if index % 2 == 0 else 5
+        draw.ellipse(
+            ((cx - dot) * scale, (cy - dot) * scale, (cx + dot) * scale, (cy + dot) * scale),
+            fill=palette[(index + 2) % len(palette)],
+        )
+    _save_supersampled(image, ACCESSORY_DIR / "sparkle_sticker.png", logical_size)
+
+
+def make_floral_sticker() -> None:
+    """Create an original pastel flower garland around the face."""
+    scale = 3
+    logical_size = (1000, 1000)
+    width, height = logical_size[0] * scale, logical_size[1] * scale
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+
+    def s(points: Iterable[tuple[float, float]]) -> list[tuple[int, int]]:
+        return [(int(round(x * scale)), int(round(y * scale))) for x, y in points]
+
+    def leaf(cx: float, cy: float, angle: float, length: float, color: RGBA) -> None:
+        points = _sparkle_points(cx, cy, length, length * 0.42, 2, angle)
+        draw.polygon(s(points), fill=color)
+        draw.line(s(points + [points[0]]), fill=(43, 92, 72, 185), width=3 * scale)
+        draw.line(s([(cx, cy), points[0]]), fill=(212, 234, 197, 110), width=2 * scale)
+
+    def flower(
+        cx: float,
+        cy: float,
+        radius: float,
+        petals: int,
+        color: RGBA,
+        rotation: float = 0.0,
+    ) -> None:
+        for index in range(petals):
+            angle = math.radians(rotation + index * 360.0 / petals)
+            px = cx + math.cos(angle) * radius * 0.62
+            py = cy + math.sin(angle) * radius * 0.62
+            points = _rotated_ellipse_points(
+                px, py, radius * 0.58, radius * 0.38, math.degrees(angle)
+            )
+            draw.polygon(s(points), fill=color)
+            draw.line(s(points + [points[0]]), fill=(119, 56, 67, 120), width=2 * scale)
+        draw.ellipse(
+            ((cx - radius * 0.30) * scale, (cy - radius * 0.30) * scale, (cx + radius * 0.30) * scale, (cy + radius * 0.30) * scale),
+            fill=(247, 197, 92, 255),
+            outline=(135, 88, 40, 175),
+            width=3 * scale,
+        )
+
+    forest = (66, 128, 109, 225)
+    sage = (126, 165, 115, 230)
+    for index in range(16):
+        angle = math.radians(index * 360.0 / 16.0 + 7.0)
+        radius = 386 if index % 2 == 0 else 432
+        cx = 500 + math.cos(angle) * radius
+        cy = 500 + math.sin(angle) * radius
+        leaf(
+            cx,
+            cy,
+            math.degrees(angle) + 90 + (28 if index % 2 else -28),
+            66 if index % 2 == 0 else 56,
+            forest if index % 2 == 0 else sage,
+        )
+    palette = (
+        (236, 126, 112, 250),
+        (255, 216, 164, 250),
+        (238, 166, 190, 250),
+        (249, 231, 205, 252),
+        (142, 197, 190, 248),
+    )
+    for index in range(12):
+        angle = math.radians(index * 360.0 / 12.0)
+        radius = 405 if index % 2 == 0 else 425
+        cx = 500 + math.cos(angle) * radius
+        cy = 500 + math.sin(angle) * radius
+        flower(
+            cx,
+            cy,
+            43 if index % 2 == 0 else 32,
+            6 if index % 2 == 0 else 5,
+            palette[index % len(palette)],
+            rotation=index * 23.0,
+        )
+    for index, (cx, cy, radius) in enumerate(
+        ((500, 86, 42), (924, 500, 34), (78, 470, 30), (510, 920, 34))
+    ):
+        flower(cx, cy, radius, 5, palette[(index + 1) % len(palette)], 18.0)
+    _save_supersampled(image, ACCESSORY_DIR / "floral_sticker.png", logical_size)
+
+
 def make_shutter_sound() -> None:
     """Generate a short, original two-stage mechanical shutter click."""
     sample_rate = 44100
@@ -812,12 +1212,26 @@ def main() -> None:
     make_sunglasses()
     make_cat_eye_glasses()
     make_cat_face_stickers()
+    make_aviator_glasses()
+    make_party_hat()
+    make_beret_hat()
+    make_sparkle_sticker()
+    make_floral_sticker()
     make_shutter_sound()
     for name in ("sunset_coast.png", "garden_cafe.png"):
         print(f"Generated {BACKGROUND_DIR / name}")
-    for name in ("round_glasses.png", "sun_glasses.png", "cat_eye_glasses.png"):
+    for name in (
+        "round_glasses.png",
+        "sun_glasses.png",
+        "cat_eye_glasses.png",
+        "cat_face_stickers.png",
+        "aviator_glasses.png",
+        "party_hat.png",
+        "beret_hat.png",
+        "sparkle_sticker.png",
+        "floral_sticker.png",
+    ):
         print(f"Generated {ACCESSORY_DIR / name}")
-    print(f"Generated {ACCESSORY_DIR / 'cat_face_stickers.png'}")
     print(f"Generated {SOUND_DIR / 'shutter.wav'}")
 
 

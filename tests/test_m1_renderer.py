@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 
 import numpy as np
 
@@ -33,7 +34,7 @@ class StubOverlayBank:
     def reset(self) -> None:
         self.reset_calls += 1
 
-    def update(self, faces, _now):
+    def update(self, faces, _now, selfie_mask=None):
         self.update_calls += 1
         self.seen_face_counts.append(len(faces))
         return self.poses
@@ -43,6 +44,17 @@ class StubOverlayBank:
         self.last_draw_shape = frame_bgr.shape
         self.last_draw_poses = tuple(poses)
         return frame_bgr
+
+
+class RecordingOverlayBank(StubOverlayBank):
+    def __init__(self, name: str, draw_order: list[str]) -> None:
+        super().__init__()
+        self.name = name
+        self.draw_order = draw_order
+
+    def draw(self, frame_bgr, poses):
+        self.draw_order.append(self.name)
+        return super().draw(frame_bgr, poses)
 
 
 def make_face(center: float) -> DetectedFace:
@@ -341,6 +353,123 @@ class FailureMessageTests(unittest.TestCase):
     def test_generic_failure_keeps_message_and_handles_empty_message(self) -> None:
         self.assertEqual(describe_failure(RuntimeError("读取中断")), "读取中断")
         self.assertIn("RuntimeError", describe_failure(RuntimeError()))
+
+
+class RendererCombinationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.width = 32
+        self.height = 20
+        compositor = BackgroundCompositor(
+            np.zeros((self.height, self.width, 3), dtype=np.uint8),
+            self.width,
+            self.height,
+        )
+        self.draw_order: list[str] = []
+        self.banks = {
+            accessory_id: RecordingOverlayBank(accessory_id, self.draw_order)
+            for accessory_id in ("round", "beret", "floral")
+        }
+        self.renderer = StudioRenderer(
+            {"bg": compositor},
+            self.banks,
+            width=self.width,
+            height=self.height,
+        )
+        self.frame = np.zeros((self.height, self.width, 3), dtype=np.uint8)
+        faces = (make_face(0.3), make_face(0.7))
+        self.vision = VisionResult(
+            landmarks=faces[0].landmarks,
+            selfie_mask=np.zeros((self.height, self.width), dtype=np.float32),
+            faces=faces,
+        )
+        self.settings = AppSettings(
+            background_mode="original",
+            background_id="bg",
+            accessory_id="round",
+            extra_accessory_ids=("beret", "floral"),
+            glasses_enabled=True,
+            glasses_mode="multi",
+        )
+
+    def test_combines_all_categories_with_hat_sticker_glasses_draw_order(self) -> None:
+        output = self.renderer.render(self.frame, self.vision, self.settings, now=1.0)
+
+        self.assertEqual(self.draw_order, ["beret", "floral", "round"])
+        self.assertEqual(output.glasses_pose_count, 3)
+        self.assertEqual(
+            set(output.normalized_poses_by_accessory),
+            {"round", "beret", "floral"},
+        )
+        for bank in self.banks.values():
+            self.assertEqual(bank.update_calls, 1)
+            self.assertEqual(bank.seen_face_counts, [2])
+            self.assertEqual(bank.draw_calls, 1)
+
+    def test_ar_toggle_hides_every_combined_overlay(self) -> None:
+        self.renderer.render(self.frame, self.vision, self.settings, now=1.0)
+        self.draw_order.clear()
+
+        output = self.renderer.render(
+            self.frame,
+            self.vision,
+            replace(self.settings, glasses_enabled=False),
+            now=1.1,
+        )
+
+        self.assertEqual(self.draw_order, [])
+        self.assertEqual(output.glasses_pose_count, 0)
+
+    def test_capture_reuses_every_combined_pose_at_target_resolution(self) -> None:
+        preview = self.renderer.render(
+            self.frame, self.vision, self.settings, now=1.0
+        )
+        self.draw_order.clear()
+        capture_frame = np.full((40, 64, 3), (7, 8, 9), dtype=np.uint8)
+
+        captured = self.renderer.render_capture(
+            capture_frame,
+            self.vision,
+            self.settings,
+            preview.normalized_poses_by_accessory,
+        )
+
+        self.assertEqual(captured.shape, (40, 64, 3))
+        self.assertEqual(self.draw_order, ["beret", "floral", "round"])
+        for bank in self.banks.values():
+            self.assertEqual(bank.update_calls, 1)
+            self.assertEqual(bank.draw_calls, 2)
+            self.assertEqual(bank.last_draw_shape, (40, 64, 3))
+            self.assertAlmostEqual(bank.last_draw_poses[0].eye_a_x, 0.3 * 64)
+            self.assertAlmostEqual(bank.last_draw_poses[0].eye_a_y, 0.4 * 40)
+
+
+    def test_disabled_category_hides_only_that_bank_in_preview_and_capture(self) -> None:
+        settings = replace(
+            self.settings,
+            disabled_accessory_categories=("hat",),
+        )
+
+        preview = self.renderer.render(self.frame, self.vision, settings, now=1.0)
+
+        self.assertEqual(self.draw_order, ["floral", "round"])
+        self.assertEqual(preview.glasses_pose_count, 2)
+        self.assertEqual(self.banks["beret"].update_calls, 1)
+        self.assertEqual(self.banks["beret"].draw_calls, 0)
+        self.assertEqual(self.banks["floral"].draw_calls, 1)
+        self.assertEqual(self.banks["round"].draw_calls, 1)
+
+        self.draw_order.clear()
+        capture_frame = np.full((40, 64, 3), (7, 8, 9), dtype=np.uint8)
+        self.renderer.render_capture(
+            capture_frame,
+            self.vision,
+            settings,
+            preview.normalized_poses_by_accessory,
+        )
+
+        self.assertEqual(self.draw_order, ["floral", "round"])
+        self.assertEqual(self.banks["beret"].draw_calls, 0)
+        self.assertEqual(self.banks["beret"].update_calls, 1)
 
 
 if __name__ == "__main__":

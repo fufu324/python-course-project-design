@@ -37,7 +37,11 @@ class CatalogAndPhotoTests(unittest.TestCase):
             image = cv2.imread(str(option.path), cv2.IMREAD_UNCHANGED)
             self.assertIsNotNone(image, option.path)
             assert image is not None
-            self.assertEqual(image.shape, (480, 1024, 4), option.path)
+            self.assertEqual(image.shape[2], 4, option.path)
+            self.assertGreaterEqual(image.shape[1], 800, option.path)
+            self.assertGreaterEqual(image.shape[0], 480, option.path)
+            if option.category == "glasses":
+                self.assertEqual(image.shape, (480, 1024, 4), option.path)
             self.assertGreater(int(image[:, :, 3].max()), 200, option.path)
             self.assertEqual(int(image[:, :, 3].min()), 0, option.path)
 
@@ -52,9 +56,34 @@ class CatalogAndPhotoTests(unittest.TestCase):
                 x_min, x_max = int(xs.min()), int(xs.max())
                 y_min, y_max = int(ys.min()), int(ys.max())
 
-                # Keep temples clear of the canvas edge and preserve a centred silhouette.
                 self.assertGreaterEqual(x_min, 8, option.path)
                 self.assertGreaterEqual(alpha.shape[1] - 1 - x_max, 8, option.path)
+                self.assertGreaterEqual(y_min, 8, option.path)
+                self.assertGreaterEqual(alpha.shape[0] - 1 - y_max, 8, option.path)
+                if option.category != "glasses":
+                    if option.category == "hat":
+                        self.assertLess(option.offset_y_eye_ratio, 0.0)
+                        visible_height_in_eye_distances = (
+                            (y_max - y_min + 1)
+                            / alpha.shape[1]
+                            * option.width_to_eye_distance
+                        )
+                        visible_width_in_eye_distances = (
+                            (x_max - x_min + 1)
+                            / alpha.shape[1]
+                            * option.width_to_eye_distance
+                        )
+                        bottom_above_eyes = (
+                            -option.offset_y_eye_ratio
+                            - visible_height_in_eye_distances * 0.5
+                        )
+                        self.assertGreaterEqual(bottom_above_eyes, 0.90)
+                        self.assertLessEqual(bottom_above_eyes, 1.15)
+                        self.assertGreaterEqual(visible_width_in_eye_distances, 3.20)
+                        self.assertLessEqual(visible_width_in_eye_distances, 4.00)
+                    continue
+
+                # Keep glasses temples clear of the edge and preserve a centred silhouette.
                 self.assertGreaterEqual(y_min, 24, option.path)
                 self.assertGreaterEqual(alpha.shape[0] - 1 - y_max, 24, option.path)
                 self.assertLessEqual(abs((x_min + x_max) - (alpha.shape[1] - 1)), 2)

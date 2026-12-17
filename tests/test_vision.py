@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from studio.vision import AsyncHandTracker, select_primary_face
+from studio.vision import deduplicate_face_indices
 
 
 class FakeHandLandmarker:
@@ -84,6 +85,35 @@ class PrimaryFaceSelectionTests(unittest.TestCase):
         transforms = [make_face_transform(30.0), make_face_transform(70.0)]
         selected = select_primary_face(faces, transforms, 960, 540)
         self.assertEqual(selected, 1)
+
+
+class FaceDeduplicationTests(unittest.TestCase):
+    def test_overlapping_detections_of_one_face_keep_only_the_larger_mesh(self) -> None:
+        smaller = make_face_mesh(0.50, 0.20)
+        larger = make_face_mesh(0.505, 0.24)
+
+        self.assertEqual(
+            deduplicate_face_indices([smaller, larger], 960, 540),
+            [1],
+        )
+
+    def test_distinct_people_side_by_side_are_both_kept(self) -> None:
+        left = make_face_mesh(0.25, 0.20)
+        right = make_face_mesh(0.75, 0.20)
+
+        self.assertEqual(
+            deduplicate_face_indices([left, right], 960, 540),
+            [0, 1],
+        )
+
+    def test_same_scale_boxes_with_low_overlap_are_not_dropped(self) -> None:
+        first = make_face_mesh(0.40, 0.20)
+        second = make_face_mesh(0.55, 0.20)
+
+        self.assertEqual(
+            deduplicate_face_indices([first, second], 960, 540),
+            [0, 1],
+        )
 
 
 if __name__ == "__main__":

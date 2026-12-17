@@ -155,7 +155,7 @@ class StubOverlayBank:
     def reset(self) -> None:
         self.reset_calls += 1
 
-    def update(self, _faces, _now):
+    def update(self, _faces, _now, selfie_mask=None):
         return self.poses
 
     def draw(self, frame_bgr: np.ndarray, _poses):

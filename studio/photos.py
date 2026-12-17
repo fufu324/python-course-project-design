@@ -32,6 +32,23 @@ class PhotoStore:
         except OSError:
             return 0
 
+    def list_photos(self, *, limit: int | None = 24) -> list[Path]:
+        """Return saved photos newest first, ignoring temporary or unrelated files."""
+        if limit is not None:
+            limit = int(limit)
+            if limit <= 0:
+                return []
+        try:
+            photos = [
+                path
+                for path in self.directory.glob("photo_*.png")
+                if path.is_file() and path.suffix.lower() == ".png"
+            ]
+        except OSError:
+            return []
+        photos.sort(key=lambda path: path.name, reverse=True)
+        return photos if limit is None else photos[:limit]
+
     def save(self, frame_bgr: np.ndarray, *, captured_at: datetime | None = None) -> Path:
         if not isinstance(frame_bgr, np.ndarray) or frame_bgr.size == 0:
             raise PhotoSaveError("当前没有可保存的画面。")

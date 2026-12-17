@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
+from studio.catalog import order_accessory_ids_for_draw
 from studio.rendering import (
     AccessoryOverlayBank,
     BackgroundCompositor,
@@ -13,7 +14,11 @@ from studio.rendering import (
     isolate_subjects_mask,
     scale_overlay_pose,
 )
-from studio.settings import AppSettings
+from studio.settings import (
+    AppSettings,
+    active_accessory_ids,
+    selected_accessory_ids,
+)
 from studio.vision import VisionResult
 
 MIN_CAPTURE_WIDTH = 960
@@ -65,6 +70,9 @@ class RenderOutput:
     face_count: int
     glasses_pose_count: int
     normalized_poses: tuple[OverlayPose, ...] = ()
+    normalized_poses_by_accessory: Mapping[str, tuple[OverlayPose, ...]] = field(
+        default_factory=dict
+    )
 
 
 class StudioRenderer:
@@ -83,7 +91,21 @@ class StudioRenderer:
         self.width = int(width)
         self.height = int(height)
         self._last_background_id: str | None = None
-        self._last_accessory_key: tuple[str, str] | None = None
+        self._last_selected_accessory_ids: frozenset[str] | None = None
+        self._last_glasses_mode: str | None = None
+
+    def _resolve_overlay_banks(
+        self, active_ids: Sequence[str]
+    ) -> dict[str, AccessoryOverlayBank]:
+        resolved: dict[str, AccessoryOverlayBank] = {}
+        for accessory_id in active_ids:
+            try:
+                resolved[accessory_id] = self._overlay_banks[accessory_id]
+            except KeyError as exc:
+                raise ValueError(
+                    f"Accessory asset is not loaded: {accessory_id}"
+                ) from exc
+        return resolved
 
     def render(
         self,
@@ -95,11 +117,12 @@ class StudioRenderer:
         try:
             compositor = self._compositors[settings.background_id]
         except KeyError as exc:
-            raise ValueError(f"Background asset is not loaded: {settings.background_id}") from exc
-        try:
-            overlay_bank = self._overlay_banks[settings.accessory_id]
-        except KeyError as exc:
-            raise ValueError(f"Accessory asset is not loaded: {settings.accessory_id}") from exc
+            raise ValueError(
+                f"Background asset is not loaded: {settings.background_id}"
+            ) from exc
+        selected_ids = selected_accessory_ids(settings)
+        active_ids = active_accessory_ids(settings)
+        overlay_banks = self._resolve_overlay_banks(selected_ids)
 
         if settings.background_mode not in {"original", "replace", "blur"}:
             raise ValueError(f"Unsupported background mode: {settings.background_mode}")
@@ -107,20 +130,38 @@ class StudioRenderer:
         if settings.background_id != self._last_background_id:
             compositor.reset()
             self._last_background_id = settings.background_id
-        accessory_key = (settings.accessory_id, settings.glasses_mode)
-        if accessory_key != self._last_accessory_key:
-            overlay_bank.reset()
-            self._last_accessory_key = accessory_key
+
+        selected_set = frozenset(selected_ids)
+        if self._last_selected_accessory_ids is None:
+            for bank in overlay_banks.values():
+                bank.reset()
+        else:
+            for accessory_id in selected_set.symmetric_difference(
+                self._last_selected_accessory_ids
+            ):
+                bank = self._overlay_banks.get(accessory_id)
+                if bank is not None:
+                    bank.reset()
+            if settings.glasses_mode != self._last_glasses_mode:
+                for bank in overlay_banks.values():
+                    bank.reset()
+        self._last_selected_accessory_ids = selected_set
+        self._last_glasses_mode = settings.glasses_mode
 
         multi_person = settings.glasses_mode == "multi"
         selected_faces = vision_result.faces if multi_person else vision_result.faces[:1]
         glasses_inputs = [
             (face.landmarks, face.face_transform) for face in selected_faces
         ]
-        normalized_poses = tuple(overlay_bank.update(glasses_inputs, now))
-        pixel_poses = [
-            scale_overlay_pose(pose, self.width, self.height) for pose in normalized_poses
-        ]
+        normalized_poses_by_accessory: dict[str, tuple[OverlayPose, ...]] = {}
+        for accessory_id in selected_ids:
+            normalized_poses_by_accessory[accessory_id] = tuple(
+                overlay_banks[accessory_id].update(
+                    glasses_inputs,
+                    now,
+                    vision_result.selfie_mask,
+                )
+            )
 
         hand_mask = None
         if settings.background_mode != "original":
@@ -140,18 +181,33 @@ class StudioRenderer:
                 settings.background_mode,
                 hand_mask=hand_mask,
             )
-        if settings.glasses_enabled and pixel_poses:
-            composed = overlay_bank.draw(composed, pixel_poses)
+
+        if settings.glasses_enabled:
+            for accessory_id in order_accessory_ids_for_draw(active_ids):
+                normalized_poses = normalized_poses_by_accessory[accessory_id]
+                if not normalized_poses:
+                    continue
+                pixel_poses = [
+                    scale_overlay_pose(pose, self.width, self.height)
+                    for pose in normalized_poses
+                ]
+                composed = overlay_banks[accessory_id].draw(composed, pixel_poses)
+
         subject_present = bool(
             subject_mask is not None and float(np.max(subject_mask)) >= 0.25
+        )
+        pose_count = sum(
+            len(normalized_poses_by_accessory.get(accessory_id, ()))
+            for accessory_id in active_ids
         )
         return RenderOutput(
             frame=composed,
             face_present=vision_result.landmarks is not None,
             subject_present=subject_present,
             face_count=len(vision_result.faces),
-            glasses_pose_count=len(pixel_poses) if settings.glasses_enabled else 0,
-            normalized_poses=normalized_poses,
+            glasses_pose_count=pose_count if settings.glasses_enabled else 0,
+            normalized_poses=normalized_poses_by_accessory.get(settings.accessory_id, ()),
+            normalized_poses_by_accessory=normalized_poses_by_accessory,
         )
 
     def render_capture(
@@ -159,7 +215,7 @@ class StudioRenderer:
         frame_bgr: np.ndarray,
         vision_result: VisionResult,
         settings: AppSettings,
-        normalized_poses: Sequence[OverlayPose],
+        normalized_poses: Mapping[str, Sequence[OverlayPose]] | Sequence[OverlayPose],
     ) -> np.ndarray:
         """Recompose the current raw frame at capture size without updating tracking."""
         try:
@@ -168,14 +224,20 @@ class StudioRenderer:
             raise ValueError(
                 f"Background asset is not loaded: {settings.background_id}"
             ) from exc
-        try:
-            overlay_bank = self._overlay_banks[settings.accessory_id]
-        except KeyError as exc:
-            raise ValueError(
-                f"Accessory asset is not loaded: {settings.accessory_id}"
-            ) from exc
+        active_ids = active_accessory_ids(settings)
+        selected_ids = selected_accessory_ids(settings)
+        overlay_banks = self._resolve_overlay_banks(selected_ids)
         if settings.background_mode not in {"original", "replace", "blur"}:
             raise ValueError(f"Unsupported background mode: {settings.background_mode}")
+
+        if isinstance(normalized_poses, Mapping):
+            poses_by_accessory = {
+                accessory_id: tuple(normalized_poses.get(accessory_id, ()))
+                for accessory_id in active_ids
+            }
+        else:
+            poses_by_accessory = {accessory_id: () for accessory_id in active_ids}
+            poses_by_accessory[settings.accessory_id] = tuple(normalized_poses)
 
         selected_faces = (
             vision_result.faces
@@ -202,9 +264,14 @@ class StudioRenderer:
 
         width = int(frame_bgr.shape[1])
         height = int(frame_bgr.shape[0])
-        pixel_poses = [
-            scale_overlay_pose(pose, width, height) for pose in normalized_poses
-        ]
-        if settings.glasses_enabled and pixel_poses:
-            composed = overlay_bank.draw(composed, pixel_poses)
+        if settings.glasses_enabled:
+            for accessory_id in order_accessory_ids_for_draw(active_ids):
+                accessory_poses = poses_by_accessory.get(accessory_id, ())
+                if not accessory_poses:
+                    continue
+                pixel_poses = [
+                    scale_overlay_pose(pose, width, height)
+                    for pose in accessory_poses
+                ]
+                composed = overlay_banks[accessory_id].draw(composed, pixel_poses)
         return composed

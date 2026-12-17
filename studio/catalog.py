@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections.abc import Iterable
 from pathlib import Path
 
 from studio.paths import ACCESSORIES_DIR, BACKGROUNDS_DIR
@@ -20,6 +21,7 @@ class AccessoryOption:
     name: str
     caption: str
     path: Path
+    category: str = "glasses"
     width_to_eye_distance: float = 2.2
     offset_x_eye_ratio: float = 0.0
     offset_y_eye_ratio: float = 0.0
@@ -30,6 +32,7 @@ class AccessoryOption:
 
     def overlay_options(self) -> dict[str, object]:
         options: dict[str, object] = {
+            "category": self.category,
             "width_to_eye_distance": self.width_to_eye_distance,
             "offset_x_eye_ratio": self.offset_x_eye_ratio,
             "offset_y_eye_ratio": self.offset_y_eye_ratio,
@@ -73,6 +76,14 @@ BACKGROUNDS: tuple[BackgroundOption, ...] = (
     ),
 )
 
+ACCESSORY_CATEGORIES = ("glasses", "hat", "sticker")
+ACCESSORY_DRAW_ORDER = ("hat", "sticker", "glasses")
+ACCESSORY_CATEGORY_LABELS: dict[str, str] = {
+    "glasses": "眼镜",
+    "hat": "帽子",
+    "sticker": "贴纸",
+}
+
 ACCESSORIES: tuple[AccessoryOption, ...] = (
     AccessoryOption(
         id="round",
@@ -100,6 +111,51 @@ ACCESSORIES: tuple[AccessoryOption, ...] = (
         decoration_path=ACCESSORIES_DIR / "cat_face_stickers.png",
         decoration_width_to_eye_distance=4.2,
     ),
+    AccessoryOption(
+        id="aviator",
+        category="glasses",
+        name="金丝飞行员",
+        caption="双梁 · 茶色渐变镜片",
+        path=ACCESSORIES_DIR / "aviator_glasses.png",
+        width_to_eye_distance=2.58,
+        offset_y_eye_ratio=0.014,
+    ),
+    AccessoryOption(
+        id="party_hat",
+        category="hat",
+        name="派对尖帽",
+        caption="珊瑚条纹 · 绒球",
+        path=ACCESSORIES_DIR / "party_hat.png",
+        width_to_eye_distance=5.0,
+        offset_y_eye_ratio=-2.72,
+    ),
+    AccessoryOption(
+        id="beret",
+        category="hat",
+        name="画家贝雷",
+        caption="青绿帽身 · 暖色帽边",
+        path=ACCESSORIES_DIR / "beret_hat.png",
+        width_to_eye_distance=5.0,
+        offset_y_eye_ratio=-1.98,
+    ),
+    AccessoryOption(
+        id="sparkle",
+        category="sticker",
+        name="星芒花环",
+        caption="环绕脸部的星点贴纸",
+        path=ACCESSORIES_DIR / "sparkle_sticker.png",
+        width_to_eye_distance=4.7,
+        offset_y_eye_ratio=0.08,
+    ),
+    AccessoryOption(
+        id="floral",
+        category="sticker",
+        name="春日花环",
+        caption="原创花叶头饰贴纸",
+        path=ACCESSORIES_DIR / "floral_sticker.png",
+        width_to_eye_distance=4.5,
+        offset_y_eye_ratio=-0.02,
+    ),
 )
 
 DEFAULT_BACKGROUND_ID = BACKGROUNDS[0].id
@@ -125,3 +181,27 @@ def get_accessory(option_id: str) -> AccessoryOption:
         if option.id == option_id:
             return option
     raise KeyError(f"Unknown accessory option: {option_id}")
+
+
+def accessories_for_category(category: str) -> tuple[AccessoryOption, ...]:
+    if category not in ACCESSORY_CATEGORY_LABELS:
+        raise KeyError(f"Unknown accessory category: {category}")
+    return tuple(option for option in ACCESSORIES if option.category == category)
+
+
+def order_accessory_ids_for_draw(option_ids: Iterable[str]) -> tuple[str, ...]:
+    """Draw hats first, stickers second, and glasses last within each person."""
+    unique_ids = tuple(dict.fromkeys(option_ids))
+    priority = {
+        category: index for index, category in enumerate(ACCESSORY_DRAW_ORDER)
+    }
+    fallback_priority = len(priority)
+
+    def sort_key(option_id: str) -> int:
+        try:
+            category = get_accessory(option_id).category
+        except KeyError:
+            return fallback_priority
+        return priority.get(category, fallback_priority)
+
+    return tuple(sorted(unique_ids, key=sort_key))

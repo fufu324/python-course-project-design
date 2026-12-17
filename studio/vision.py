@@ -33,6 +33,8 @@ class DetectedFace:
 PRIMARY_FACE_DEPTH_MIN_TOLERANCE_CM = 8.0
 PRIMARY_FACE_DEPTH_RELATIVE_TOLERANCE = 0.10
 PRIMARY_FACE_SCALE_TOLERANCE = 0.08
+DUPLICATE_FACE_MIN_OVERLAP = 0.55
+DUPLICATE_FACE_MIN_SCALE_RATIO = 0.72
 
 
 def _valid_face_points(landmarks: np.ndarray) -> np.ndarray | None:
@@ -60,6 +62,84 @@ def face_anchor_pixels(
     return float(center[0] * frame_width), float(center[1] * frame_height)
 
 
+def _face_bounds_pixels(
+    landmarks: np.ndarray,
+    frame_width: int,
+    frame_height: int,
+) -> tuple[float, float, float, float] | None:
+    points = _valid_face_points(landmarks)
+    if points is None:
+        return None
+    xs = points[:, 0] * float(frame_width)
+    ys = points[:, 1] * float(frame_height)
+    left = float(xs.min())
+    right = float(xs.max())
+    top = float(ys.min())
+    bottom = float(ys.max())
+    if right <= left or bottom <= top:
+        return None
+    return left, top, right, bottom
+
+
+def _face_boxes_are_duplicate(
+    first: tuple[float, float, float, float],
+    second: tuple[float, float, float, float],
+) -> bool:
+    first_width = first[2] - first[0]
+    first_height = first[3] - first[1]
+    second_width = second[2] - second[0]
+    second_height = second[3] - second[1]
+    intersection_width = max(
+        0.0, min(first[2], second[2]) - max(first[0], second[0])
+    )
+    intersection_height = max(
+        0.0, min(first[3], second[3]) - max(first[1], second[1])
+    )
+    intersection = intersection_width * intersection_height
+    if intersection <= 0.0:
+        return False
+    first_area = first_width * first_height
+    second_area = second_width * second_height
+    union = first_area + second_area - intersection
+    if union <= 0.0 or intersection / union < DUPLICATE_FACE_MIN_OVERLAP:
+        return False
+    width_ratio = min(first_width, second_width) / max(first_width, second_width)
+    height_ratio = min(first_height, second_height) / max(first_height, second_height)
+    return min(width_ratio, height_ratio) >= DUPLICATE_FACE_MIN_SCALE_RATIO
+
+
+def deduplicate_face_indices(
+    face_landmarks: Sequence[np.ndarray],
+    frame_width: int,
+    frame_height: int,
+) -> list[int]:
+    """Drop duplicate detections of one face while keeping distinct people."""
+    if frame_width <= 0 or frame_height <= 0:
+        return []
+    candidates: list[tuple[int, tuple[float, float, float, float]]] = []
+    for index, landmarks in enumerate(face_landmarks):
+        bounds = _face_bounds_pixels(landmarks, frame_width, frame_height)
+        if bounds is not None:
+            candidates.append((index, bounds))
+
+    ordered = sorted(
+        candidates,
+        key=lambda item: (
+            -((item[1][2] - item[1][0]) * (item[1][3] - item[1][1])),
+            item[0],
+        ),
+    )
+    kept: list[tuple[int, tuple[float, float, float, float]]] = []
+    for index, bounds in ordered:
+        if any(
+            _face_boxes_are_duplicate(bounds, existing_bounds)
+            for _existing_index, existing_bounds in kept
+        ):
+            continue
+        kept.append((index, bounds))
+    return sorted(index for index, _bounds in kept)
+
+
 def _face_depth_cm(face_transform: np.ndarray | None) -> float | None:
     if face_transform is None:
         return None
@@ -74,7 +154,7 @@ def _face_depth_cm(face_transform: np.ndarray | None) -> float | None:
 
 def select_primary_face(
     face_landmarks: Sequence[np.ndarray],
-    face_transforms: Sequence[np.ndarray] | None,
+    face_transforms: Sequence[np.ndarray | None] | None,
     frame_width: int,
     frame_height: int,
 ) -> int | None:
@@ -306,13 +386,19 @@ class VisionProcessor:
 
         face_result = self._face_landmarker.detect(mp_image)
         height, width = frame_bgr.shape[:2]
-        detected_landmarks = [
+        raw_landmarks = [
             np.array([(point.x, point.y, point.z) for point in face], dtype=np.float32)
             for face in face_result.face_landmarks
         ]
-        detected_transforms = [
+        raw_transforms = [
             np.array(matrix, dtype=np.float32, copy=True)
             for matrix in face_result.facial_transformation_matrixes
+        ]
+        face_indices = deduplicate_face_indices(raw_landmarks, width, height)
+        detected_landmarks = [raw_landmarks[index] for index in face_indices]
+        detected_transforms: list[np.ndarray | None] = [
+            raw_transforms[index] if index < len(raw_transforms) else None
+            for index in face_indices
         ]
         primary_index = select_primary_face(
             detected_landmarks, detected_transforms, width, height

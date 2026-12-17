@@ -9,15 +9,18 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from studio.catalog import (
+    ACCESSORY_CATEGORIES,
     ACCESSORY_IDS,
     BACKGROUND_IDS,
     DEFAULT_ACCESSORY_ID,
     DEFAULT_BACKGROUND_ID,
+    get_accessory,
 )
 
 BACKGROUND_MODES = ("original", "replace", "blur")
 UI_SCALES = (0.9, 1.0, 1.1, 1.2)
 GLASSES_MODES = ("single", "multi")
+COUNTDOWN_OPTIONS = (0, 3, 5)
 SETTINGS_VERSION = 1
 
 
@@ -27,12 +30,39 @@ class AppSettings:
     background_id: str = DEFAULT_BACKGROUND_ID
     glasses_enabled: bool = True
     accessory_id: str = DEFAULT_ACCESSORY_ID
+    extra_accessory_ids: tuple[str, ...] = ()
+    disabled_accessory_categories: tuple[str, ...] = ()
     glasses_mode: str = "single"
     ui_scale: float = 1.0
+    countdown_seconds: int = 0
+    gesture_enabled: bool = False
     version: int = SETTINGS_VERSION
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def selected_accessory_ids(settings: AppSettings) -> tuple[str, ...]:
+    """Return selected effects in primary-first order without duplicates."""
+    ordered: list[str] = []
+    for accessory_id in (settings.accessory_id, *settings.extra_accessory_ids):
+        if accessory_id not in ordered:
+            ordered.append(accessory_id)
+    return tuple(ordered)
+
+
+def active_accessory_ids(settings: AppSettings) -> tuple[str, ...]:
+    """Return effects visible after per-category switches are applied."""
+    disabled = set(settings.disabled_accessory_categories)
+    active: list[str] = []
+    for accessory_id in selected_accessory_ids(settings):
+        try:
+            category = get_accessory(accessory_id).category
+        except KeyError:
+            category = None
+        if category not in disabled:
+            active.append(accessory_id)
+    return tuple(active)
 
 
 @dataclass(frozen=True)
@@ -87,6 +117,57 @@ def normalize_settings(
         issues.append("眼镜素材")
         accessory_id = default_accessory_id
 
+    raw_extra_accessory_ids = candidate.get("extra_accessory_ids", ())
+    extra_accessory_ids: list[str] = []
+    extra_settings_invalid = False
+    if not isinstance(raw_extra_accessory_ids, (list, tuple)):
+        extra_settings_invalid = True
+    else:
+        seen_accessory_ids = {accessory_id}
+        seen_categories: set[str] = set()
+        try:
+            seen_categories.add(get_accessory(accessory_id).category)
+        except KeyError:
+            pass
+        for raw_extra in raw_extra_accessory_ids:
+            if not isinstance(raw_extra, str) or raw_extra not in accessory_ids:
+                extra_settings_invalid = True
+                continue
+            if raw_extra in seen_accessory_ids:
+                continue
+            category: str | None = None
+            try:
+                category = get_accessory(raw_extra).category
+            except KeyError:
+                pass
+            if category is not None and category in seen_categories:
+                extra_settings_invalid = True
+                continue
+            extra_accessory_ids.append(raw_extra)
+            seen_accessory_ids.add(raw_extra)
+            if category is not None:
+                seen_categories.add(category)
+    if extra_settings_invalid:
+        issues.append("AR 特效组合")
+
+    raw_disabled_categories = candidate.get("disabled_accessory_categories", ())
+    disabled_categories: list[str] = []
+    disabled_categories_invalid = False
+    if not isinstance(raw_disabled_categories, (list, tuple)):
+        disabled_categories_invalid = True
+    else:
+        for raw_category in raw_disabled_categories:
+            if (
+                not isinstance(raw_category, str)
+                or raw_category not in ACCESSORY_CATEGORIES
+            ):
+                disabled_categories_invalid = True
+                continue
+            if raw_category not in disabled_categories:
+                disabled_categories.append(raw_category)
+    if disabled_categories_invalid:
+        issues.append("AR 分类开关")
+
     glasses_mode = candidate.get("glasses_mode", defaults.glasses_mode)
     if glasses_mode not in GLASSES_MODES:
         issues.append("人物模式")
@@ -105,14 +186,34 @@ def normalize_settings(
         else:
             ui_scale = nearest_scale
 
+    raw_countdown = candidate.get("countdown_seconds", defaults.countdown_seconds)
+    countdown_seconds = defaults.countdown_seconds
+    if (
+        isinstance(raw_countdown, bool)
+        or not isinstance(raw_countdown, int)
+        or raw_countdown not in COUNTDOWN_OPTIONS
+    ):
+        issues.append("倒计时设置")
+    else:
+        countdown_seconds = raw_countdown
+
+    gesture_enabled = candidate.get("gesture_enabled", defaults.gesture_enabled)
+    if not isinstance(gesture_enabled, bool):
+        issues.append("手势控制")
+        gesture_enabled = defaults.gesture_enabled
+
     return (
         AppSettings(
             background_mode=str(background_mode),
             background_id=str(background_id),
             glasses_enabled=glasses_enabled,
             accessory_id=str(accessory_id),
+            extra_accessory_ids=tuple(extra_accessory_ids),
+            disabled_accessory_categories=tuple(disabled_categories),
             glasses_mode=str(glasses_mode),
             ui_scale=ui_scale,
+            countdown_seconds=countdown_seconds,
+            gesture_enabled=gesture_enabled,
         ),
         tuple(issues),
     )

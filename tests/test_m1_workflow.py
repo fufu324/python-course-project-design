@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import json
 import re
 import time
@@ -111,6 +112,7 @@ class M1WorkflowTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         remove_test_directory(self.directory)
+        gc.collect()
 
     @contextmanager
     def _create_app(
@@ -124,6 +126,7 @@ class M1WorkflowTests(unittest.TestCase):
             patch("studio.m1_app.CameraReader", camera_class),
             patch("studio.m1_app.SETTINGS_PATH", self.settings_path),
             patch("studio.m1_app.PHOTOS_DIR", self.photos_dir),
+            patch("studio.m1_app.M2_REPORT_PATH", self.directory / "m2_report.json"),
         ):
             app = M1Application()
             app.root.withdraw()
@@ -423,6 +426,134 @@ class M1WorkflowTests(unittest.TestCase):
         app._shutter_sound = sound
         app._trigger_capture_flash = lambda: None  # type: ignore[method-assign]
         return sound
+
+    def test_countdown_persists_and_runs_before_single_capture(self) -> None:
+        with self._create_app(idle=True) as app:
+            self._prepare_idle_running_app(app)
+            self.assertEqual(set(app._countdown_buttons), {0, 3, 5})
+            self.assertFalse(app._countdown_overlay.winfo_manager())
+
+            app._select_countdown(3)
+            self.assertEqual(app._settings_snapshot().countdown_seconds, 3)
+            self.assertEqual(self._persisted_settings()["countdown_seconds"], 3)
+            self.assertEqual(app._countdown_buttons[3].cget("bg"), PRIMARY_COLOR)
+
+            app._on_capture_click()
+            self.assertEqual(app._countdown_remaining, 3)
+            self.assertFalse(app._capture_pending)
+            self.assertFalse(app._capture_event.is_set())
+            self.assertEqual(app._countdown_overlay.winfo_manager(), "place")
+            self.assertEqual(str(app._countdown_overlay.cget("text")), "3")
+            self.assertEqual(app._status_text, "倒计时 · 3 秒")
+            self.assertIn("取消倒计时", str(app.capture_button.cget("text")))
+            self.assertEqual(str(app.capture_button.cget("state")), tk.NORMAL)
+            self.assertEqual(str(app._countdown_buttons[3].cget("state")), tk.DISABLED)
+
+            for expected in (2, 1):
+                app._cancel_job("_countdown_job")
+                app._tick_countdown()
+                self.assertEqual(app._countdown_remaining, expected)
+                self.assertEqual(str(app._countdown_overlay.cget("text")), str(expected))
+                self.assertFalse(app._capture_pending)
+
+            app._cancel_job("_countdown_job")
+            app._tick_countdown()
+            self.assertIsNone(app._countdown_remaining)
+            self.assertTrue(app._capture_pending)
+            self.assertTrue(app._capture_event.is_set())
+            self.assertFalse(app._countdown_overlay.winfo_manager())
+            self.assertEqual(str(app.capture_button.cget("state")), tk.DISABLED)
+            self.assertIn("正在保存", str(app.capture_button.cget("text")))
+            self.assertEqual(app._status_text, "正在拍照")
+
+            app._capture_event.clear()
+            app._handle_photo_saved(
+                {
+                    "path": str(self.photos_dir / "countdown.png"),
+                    "width": 960,
+                    "height": 540,
+                }
+            )
+            self.assertFalse(app._capture_pending)
+
+    def test_countdown_cancel_through_button_and_escape_does_not_capture(self) -> None:
+        with self._create_app(idle=True) as app:
+            self._prepare_idle_running_app(app)
+            app._select_countdown(5)
+
+            app._on_space_key(None)
+            app._on_space_release(None)
+            self.assertEqual(app._countdown_remaining, 5)
+            app._on_capture_click()
+            self.assertIsNone(app._countdown_remaining)
+            self.assertFalse(app._capture_pending)
+            self.assertFalse(app._capture_event.is_set())
+            self.assertFalse(app._countdown_overlay.winfo_manager())
+            self.assertEqual(app._status_text, "就绪")
+            self.assertIn("已取消倒计时", app.hint_var.get())
+            self.assertIn("拍照保存", str(app.capture_button.cget("text")))
+
+            app._on_space_key(None)
+            app._on_space_release(None)
+            self.assertEqual(app._countdown_remaining, 5)
+            self.assertEqual(app._on_escape_key(None), "break")
+            self.assertFalse(app._closing)
+            self.assertIsNone(app._countdown_remaining)
+            self.assertFalse(app._capture_pending)
+            self.assertFalse(app._capture_event.is_set())
+
+    def test_countdown_setting_does_not_delay_long_press_burst(self) -> None:
+        with self._create_app(idle=True) as app:
+            self._prepare_idle_running_app(app)
+            app._select_countdown(5)
+            initial_photo_count = app._photo_count
+            with (
+                patch("studio.m1_app.BURST_HOLD_MS", 15),
+                patch("studio.m1_app.BURST_INTERVAL_MS", 1000),
+            ):
+                app._on_capture_button_press(None)
+                self.assertTrue(
+                    self._pump_until(
+                        app,
+                        lambda: app._burst_active and app._capture_pending,
+                        timeout=1.0,
+                    )
+                )
+                self.assertIsNone(app._countdown_remaining)
+                self.assertTrue(app._capture_event.is_set())
+
+                app._on_capture_button_release(None)
+                app._on_capture_click()
+                app._capture_event.clear()
+                app._handle_photo_saved(
+                    {"path": str(self.photos_dir / "countdown_burst.png")}
+                )
+                self.assertFalse(app._burst_active)
+                self.assertIsNone(app._countdown_remaining)
+                self.assertEqual(app._photo_count, initial_photo_count + 1)
+
+    def test_countdown_clears_on_scale_change_and_worker_error(self) -> None:
+        with self._create_app(idle=True) as app:
+            self._prepare_idle_running_app(app)
+            app._select_countdown(3)
+            app._on_capture_click()
+            self.assertEqual(app._countdown_remaining, 3)
+
+            app._set_ui_scale(1.1)
+            self.assertIsNone(app._countdown_remaining)
+            self.assertIsNone(app._countdown_job)
+            self.assertFalse(app._countdown_overlay.winfo_manager())
+            self.assertEqual(app._settings_snapshot().countdown_seconds, 3)
+            self.assertEqual(app._status_text, "就绪")
+            self.assertIn("已取消倒计时", app.hint_var.get())
+
+            app._on_capture_click()
+            self.assertEqual(app._countdown_remaining, 3)
+            app._handle_worker_error({"message": "camera lost", "running": True})
+            self.assertIsNone(app._countdown_remaining)
+            self.assertIsNone(app._countdown_job)
+            self.assertFalse(app._countdown_overlay.winfo_manager())
+            self.assertEqual(str(app.capture_button.cget("state")), tk.DISABLED)
 
     def test_short_capture_click_requests_one_photo_without_burst(self) -> None:
         with self._create_app(idle=True) as app:
