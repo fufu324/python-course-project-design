@@ -74,6 +74,42 @@ BACKGROUNDS: tuple[BackgroundOption, ...] = (
         caption="自然窗景",
         path=BACKGROUNDS_DIR / "garden_cafe.png",
     ),
+    BackgroundOption(
+        id="floral_studio",
+        name="花艺棚拍",
+        caption="暖调花艺布景",
+        path=BACKGROUNDS_DIR / "floral_studio.png",
+    ),
+    BackgroundOption(
+        id="pastel_bedroom",
+        name="奶油卧室",
+        caption="粉蓝手账卧室",
+        path=BACKGROUNDS_DIR / "pastel_bedroom.png",
+    ),
+    BackgroundOption(
+        id="coffee_shop",
+        name="巷口咖啡",
+        caption="绿藤街角小店",
+        path=BACKGROUNDS_DIR / "coffee_shop.png",
+    ),
+    BackgroundOption(
+        id="cozy_livingroom",
+        name="暖阳客厅",
+        caption="绘本风窗边沙发",
+        path=BACKGROUNDS_DIR / "cozy_livingroom.png",
+    ),
+    BackgroundOption(
+        id="animal_livingroom",
+        name="萌宠客厅",
+        caption="一起看书的午后",
+        path=BACKGROUNDS_DIR / "animal_livingroom.png",
+    ),
+    BackgroundOption(
+        id="cream_backdrop",
+        name="奶油棚景",
+        caption="极简柔光背景板",
+        path=BACKGROUNDS_DIR / "cream_backdrop.png",
+    ),
 )
 
 ACCESSORY_CATEGORIES = ("glasses", "hat", "sticker")
