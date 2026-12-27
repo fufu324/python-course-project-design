@@ -393,8 +393,8 @@ class FramedPhotoStore:
                 dir=directory,
                 delete=False,
             ) as handle:
-                image.convert("RGB").save(handle, format="PNG", optimize=True)
                 temp_path = Path(handle.name)
+                image.convert("RGB").save(handle, format="PNG", optimize=True)
             os.replace(temp_path, target)
             temp_path = None
             return target

@@ -225,9 +225,9 @@ def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
             dir=path.parent,
             delete=False,
         ) as temp_file:
+            temp_path = Path(temp_file.name)
             json.dump(payload, temp_file, ensure_ascii=False, indent=2)
             temp_file.write("\n")
-            temp_path = Path(temp_file.name)
         os.replace(temp_path, path)
     finally:
         if temp_path is not None and temp_path.exists():

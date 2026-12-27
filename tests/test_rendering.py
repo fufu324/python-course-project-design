@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import unittest
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -18,6 +19,14 @@ from studio.rendering import (
     scale_overlay_pose,
 )
 from tests.helpers import make_test_directory, remove_test_directory
+
+
+def write_test_png(path: Path, image: np.ndarray) -> bool:
+    # cv2.imwrite cannot open all Windows paths, even for test fixtures.
+    ok, data = cv2.imencode(".png", image)
+    if not ok:
+        raise ValueError("Test PNG encoding failed")
+    return path.write_bytes(data.tobytes()) == data.nbytes
 
 
 def make_landmarks(eye_a: tuple[float, float], eye_b: tuple[float, float]) -> np.ndarray:
@@ -125,7 +134,7 @@ class RenderingTests(unittest.TestCase):
             asset = np.zeros((50, 100, 4), dtype=np.uint8)
             asset[:, :, 2] = 255
             asset[:, :, 3] = 255
-            self.assertTrue(cv2.imwrite(str(asset_path), asset))
+            self.assertTrue(write_test_png(asset_path, asset))
 
             overlay = AccessoryOverlay(asset_path, width_to_eye_distance=2.0)
             frame = np.zeros((240, 360, 3), dtype=np.uint8)
@@ -146,7 +155,7 @@ class RenderingTests(unittest.TestCase):
             asset = np.zeros((20, 100, 4), dtype=np.uint8)
             asset[:, :, 1] = 255
             asset[:, :, 3] = 255
-            cv2.imwrite(str(asset_path), asset)
+            write_test_png(asset_path, asset)
 
             overlay = AccessoryOverlay(asset_path, width_to_eye_distance=1.0)
             frame = np.zeros((320, 360, 3), dtype=np.uint8)
@@ -162,7 +171,7 @@ class RenderingTests(unittest.TestCase):
         temp_dir = make_test_directory()
         try:
             asset_path = temp_dir / "glasses.png"
-            cv2.imwrite(str(asset_path), np.full((10, 10, 4), 255, dtype=np.uint8))
+            write_test_png(asset_path, np.full((10, 10, 4), 255, dtype=np.uint8))
             overlay = AccessoryOverlay(
                 asset_path,
                 smoothing_time_constant=0.05,
@@ -212,7 +221,7 @@ class RenderingTests(unittest.TestCase):
             asset = np.zeros((50, 100, 4), dtype=np.uint8)
             asset[:, :, 2] = 255
             asset[:, :, 3] = 255
-            self.assertTrue(cv2.imwrite(str(asset_path), asset))
+            self.assertTrue(write_test_png(asset_path, asset))
 
             overlay = AccessoryOverlay(asset_path, width_to_eye_distance=2.0)
             normalized = overlay.update(make_landmarks((0.30, 0.40), (0.50, 0.40)), now=1.0)
@@ -229,7 +238,7 @@ class RenderingTests(unittest.TestCase):
         temp_dir = make_test_directory()
         try:
             asset_path = temp_dir / "glasses.png"
-            cv2.imwrite(str(asset_path), np.full((20, 40, 4), 255, dtype=np.uint8))
+            write_test_png(asset_path, np.full((20, 40, 4), 255, dtype=np.uint8))
             overlay = AccessoryOverlay(asset_path)
             eye_a = (0.35, 0.42)
             eye_b = (0.55, 0.42)
@@ -264,7 +273,7 @@ class RenderingTests(unittest.TestCase):
         temp_dir = make_test_directory()
         try:
             asset_path = temp_dir / "glasses.png"
-            cv2.imwrite(str(asset_path), np.full((20, 40, 4), 255, dtype=np.uint8))
+            write_test_png(asset_path, np.full((20, 40, 4), 255, dtype=np.uint8))
             overlay = AccessoryOverlay(asset_path)
             center_x = 0.45
             opened = overlay.update(
@@ -312,7 +321,7 @@ class RenderingTests(unittest.TestCase):
         temp_dir = make_test_directory()
         try:
             asset_path = temp_dir / "glasses.png"
-            cv2.imwrite(str(asset_path), np.full((20, 40, 4), 255, dtype=np.uint8))
+            write_test_png(asset_path, np.full((20, 40, 4), 255, dtype=np.uint8))
             overlay = AccessoryOverlay(asset_path)
             center_x = 0.45
             now = 1.0
@@ -388,7 +397,7 @@ class RenderingTests(unittest.TestCase):
         temp_dir = make_test_directory()
         try:
             asset_path = temp_dir / "glasses.png"
-            cv2.imwrite(str(asset_path), np.full((20, 40, 4), 255, dtype=np.uint8))
+            write_test_png(asset_path, np.full((20, 40, 4), 255, dtype=np.uint8))
             overlay = AccessoryOverlay(asset_path)
             center_x = 0.45
             now = 1.0
@@ -444,7 +453,7 @@ class RenderingTests(unittest.TestCase):
             asset = np.zeros((50, 100, 4), dtype=np.uint8)
             asset[:, :, 2] = 255
             asset[:, :, 3] = 255
-            self.assertTrue(cv2.imwrite(str(asset_path), asset))
+            self.assertTrue(write_test_png(asset_path, asset))
 
             overlay = AccessoryOverlay(asset_path, width_to_eye_distance=2.0)
             transform = np.eye(4, dtype=np.float32)
@@ -538,7 +547,7 @@ class RenderingTests(unittest.TestCase):
             asset_path = temp_dir / "glasses.png"
             asset = np.zeros((50, 100, 4), dtype=np.uint8)
             asset[:, :, 3] = 255
-            cv2.imwrite(str(asset_path), asset)
+            write_test_png(asset_path, asset)
 
             overlay = AccessoryOverlay(asset_path, width_to_eye_distance=2.0)
             pose = OverlayPose(
@@ -575,7 +584,7 @@ class RenderingTests(unittest.TestCase):
         temp_dir = make_test_directory()
         try:
             asset_path = temp_dir / "glasses.png"
-            cv2.imwrite(str(asset_path), np.full((10, 10, 4), 255, dtype=np.uint8))
+            write_test_png(asset_path, np.full((10, 10, 4), 255, dtype=np.uint8))
             overlay = AccessoryOverlay(
                 asset_path,
                 smoothing_time_constant=0.03,
@@ -608,10 +617,10 @@ class RenderingTests(unittest.TestCase):
             decoration_path = temp_dir / "decoration.png"
             frame_asset = np.zeros((50, 100, 4), dtype=np.uint8)
             frame_asset[20:30, 30:70] = (255, 0, 0, 255)
-            cv2.imwrite(str(main_path), frame_asset)
+            write_test_png(main_path, frame_asset)
             decoration_asset = np.zeros((140, 140, 4), dtype=np.uint8)
             decoration_asset[55:85, 30:110] = (0, 255, 0, 255)
-            cv2.imwrite(str(decoration_path), decoration_asset)
+            write_test_png(decoration_path, decoration_asset)
 
             overlay = AccessoryOverlay(
                 main_path,
@@ -636,9 +645,9 @@ class RenderingTests(unittest.TestCase):
         try:
             main_path = temp_dir / "frame.png"
             decoration_path = temp_dir / "decoration.png"
-            cv2.imwrite(str(main_path), np.zeros((20, 40, 4), dtype=np.uint8))
-            cv2.imwrite(
-                str(decoration_path),
+            write_test_png(main_path, np.zeros((20, 40, 4), dtype=np.uint8))
+            write_test_png(
+                decoration_path,
                 np.full((140, 140, 4), 255, dtype=np.uint8),
             )
             overlay = AccessoryOverlay(
@@ -683,9 +692,9 @@ class RenderingTests(unittest.TestCase):
         try:
             main_path = temp_dir / "frame.png"
             decoration_path = temp_dir / "decoration.png"
-            cv2.imwrite(str(main_path), np.zeros((20, 40, 4), dtype=np.uint8))
-            cv2.imwrite(
-                str(decoration_path),
+            write_test_png(main_path, np.zeros((20, 40, 4), dtype=np.uint8))
+            write_test_png(
+                decoration_path,
                 np.full((140, 140, 4), 255, dtype=np.uint8),
             )
             overlay = AccessoryOverlay(
@@ -723,7 +732,7 @@ class RenderingTests(unittest.TestCase):
         temp_dir = make_test_directory()
         try:
             asset_path = temp_dir / "glasses.png"
-            cv2.imwrite(str(asset_path), np.full((20, 40, 4), 255, dtype=np.uint8))
+            write_test_png(asset_path, np.full((20, 40, 4), 255, dtype=np.uint8))
             bank = AccessoryOverlayBank(
                 asset_path,
                 max_wearers=2,

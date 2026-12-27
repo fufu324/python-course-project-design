@@ -12,6 +12,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
+from studio.image_io import read_image
 from studio.catalog import ACCESSORY_IDS, BACKGROUND_IDS
 from studio.m1_app import (
     ACTION_BAR_HEIGHT,
@@ -219,7 +220,7 @@ class M1WorkflowTests(unittest.TestCase):
             self.assertIsNone(app._flash_job)
             self.assertIs(app._photo, app._last_preview_photo)
             assert app._last_photo_path is not None
-            saved = cv2.imread(str(app._last_photo_path), cv2.IMREAD_COLOR)
+            saved = read_image(app._last_photo_path, cv2.IMREAD_COLOR)
             self.assertIsNotNone(saved)
             assert saved is not None
             self.assertEqual(saved.shape, (540, 960, 3))
@@ -260,7 +261,7 @@ class M1WorkflowTests(unittest.TestCase):
                 )
             )
             assert app._last_photo_path is not None
-            saved = cv2.imread(str(app._last_photo_path), cv2.IMREAD_COLOR)
+            saved = read_image(app._last_photo_path, cv2.IMREAD_COLOR)
             self.assertIsNotNone(saved)
             assert saved is not None
             self.assertEqual(saved.shape, (720, 1280, 3))
@@ -295,7 +296,7 @@ class M1WorkflowTests(unittest.TestCase):
                 )
             )
             assert app._last_photo_path is not None
-            saved = cv2.imread(str(app._last_photo_path), cv2.IMREAD_COLOR)
+            saved = read_image(app._last_photo_path, cv2.IMREAD_COLOR)
             assert saved is not None
             self.assertEqual(saved.shape, (720, 1280, 3))
             np.testing.assert_array_equal(saved[2, 2], green)
@@ -328,7 +329,7 @@ class M1WorkflowTests(unittest.TestCase):
                 )
             )
             assert app._last_photo_path is not None
-            saved = cv2.imread(str(app._last_photo_path), cv2.IMREAD_COLOR)
+            saved = read_image(app._last_photo_path, cv2.IMREAD_COLOR)
             assert saved is not None
             self.assertEqual(saved.shape, (540, 960, 3))
             np.testing.assert_array_equal(saved[5, 5], green)
@@ -993,6 +994,30 @@ class M1WorkflowTests(unittest.TestCase):
             self.assertGreaterEqual(baseline[0], 18)
             self.assertGreaterEqual(baseline[1], 15)
             self.assertGreaterEqual(baseline[2], 14)
+
+    def test_background_pages_reach_all_options_without_changing_selection(self) -> None:
+        with self._create_app(idle=True) as app:
+            def visible_ids():
+                return [
+                    key for key, item in app._background_cards.items()
+                    if item["card"].winfo_manager() == "grid"
+                ]
+
+            initial = app._settings_snapshot()
+            seen = []
+            for button in app._background_page_buttons:
+                button.invoke()
+                self.assertLessEqual(len(visible_ids()), 3)
+                seen.extend(visible_ids())
+            self.assertEqual(seen, list(BACKGROUND_IDS))
+            self.assertEqual(app._settings_snapshot(), initial)
+            for key in reversed(BACKGROUND_IDS):
+                app._select_background(key)
+                self.assertIn(key, visible_ids())
+                self.assertEqual(app._settings_snapshot().background_id, key)
+            app._select_background(BACKGROUND_IDS[-1])
+            app._set_ui_scale(1.2)
+            self.assertIn(BACKGROUND_IDS[-1], visible_ids())
 
     def test_sidebar_content_fits_width_and_default_height(self) -> None:
         with self._create_app(idle=True) as app:

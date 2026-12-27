@@ -6,6 +6,7 @@ from datetime import datetime
 import cv2
 import numpy as np
 
+from studio.image_io import read_image
 from studio.catalog import ACCESSORIES, BACKGROUNDS, get_accessory, get_background
 from studio.photos import PhotoSaveError, PhotoStore
 from studio.preview_buffer import PreviewMailbox
@@ -29,12 +30,12 @@ class CatalogAndPhotoTests(unittest.TestCase):
 
     def test_all_catalog_assets_exist_and_have_expected_channels(self) -> None:
         for option in BACKGROUNDS:
-            image = cv2.imread(str(option.path), cv2.IMREAD_COLOR)
+            image = read_image(option.path, cv2.IMREAD_COLOR)
             self.assertIsNotNone(image, option.path)
             assert image is not None
             self.assertEqual(image.shape, (720, 1280, 3), option.path)
         for option in ACCESSORIES:
-            image = cv2.imread(str(option.path), cv2.IMREAD_UNCHANGED)
+            image = read_image(option.path, cv2.IMREAD_UNCHANGED)
             self.assertIsNotNone(image, option.path)
             assert image is not None
             self.assertEqual(image.shape[2], 4, option.path)
@@ -48,7 +49,7 @@ class CatalogAndPhotoTests(unittest.TestCase):
     def test_accessory_geometry_is_balanced_and_calibrated_for_try_on(self) -> None:
         for option in ACCESSORIES:
             with self.subTest(option=option.id):
-                image = cv2.imread(str(option.path), cv2.IMREAD_UNCHANGED)
+                image = read_image(option.path, cv2.IMREAD_UNCHANGED)
                 self.assertIsNotNone(image, option.path)
                 assert image is not None
                 alpha = image[:, :, 3]
@@ -107,7 +108,7 @@ class CatalogAndPhotoTests(unittest.TestCase):
         self.assertEqual(options["decoration_path"], decoration_path)
         self.assertEqual(options["decoration_width_to_eye_distance"], 4.2)
 
-        image = cv2.imread(str(decoration_path), cv2.IMREAD_UNCHANGED)
+        image = read_image(decoration_path, cv2.IMREAD_UNCHANGED)
         self.assertIsNotNone(image, decoration_path)
         assert image is not None
         self.assertEqual(image.shape, (1440, 1400, 4))
@@ -177,7 +178,7 @@ class CatalogAndPhotoTests(unittest.TestCase):
             self.assertNotEqual(first, second)
             self.assertTrue(first.name.startswith("photo_20261215_203040_123456"))
             self.assertEqual(store.existing_count(), 2)
-            decoded = cv2.imread(str(second), cv2.IMREAD_COLOR)
+            decoded = read_image(second, cv2.IMREAD_COLOR)
             self.assertIsNotNone(decoded)
             assert decoded is not None
             np.testing.assert_array_equal(decoded, frame)

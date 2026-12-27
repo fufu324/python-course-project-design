@@ -8,6 +8,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from studio.image_io import read_image
+
 # Eye corners stay stable while eyelids move during a blink.
 LEFT_EYE_INDICES = (33, 133)
 RIGHT_EYE_INDICES = (362, 263)
@@ -615,7 +617,7 @@ class AccessoryOverlay:
         shadow_offset_y: float = 1.6,
         default_depth_to_eye_distance: float = DEFAULT_DEPTH_TO_EYE_DISTANCE,
     ) -> None:
-        image = cv2.imread(str(image_path), cv2.IMREAD_UNCHANGED)
+        image = read_image(image_path, cv2.IMREAD_UNCHANGED)
         if image is None:
             raise FileNotFoundError(f"Unable to load accessory image: {image_path}")
         if image.ndim == 2:
@@ -692,7 +694,7 @@ class AccessoryOverlay:
         self.decoration_offset_x_eye_ratio = 0.0
         self.decoration_offset_y_eye_ratio = 0.0
         if decoration_path is not None:
-            decoration = cv2.imread(str(decoration_path), cv2.IMREAD_UNCHANGED)
+            decoration = read_image(decoration_path, cv2.IMREAD_UNCHANGED)
             if decoration is None:
                 raise FileNotFoundError(
                     f"Unable to load accessory image: {decoration_path}"

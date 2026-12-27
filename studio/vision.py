@@ -313,8 +313,10 @@ class VisionProcessor:
         if self.hand_model_path is not None and not self.hand_model_path.is_file():
             raise FileNotFoundError(f"Hand landmarker model not found: {self.hand_model_path}")
 
+        # MediaPipe's native Windows file API can reject a valid Unicode path.
+        # Passing bytes also works when the project lives in a Chinese directory.
         face_options = mp_vision.FaceLandmarkerOptions(
-            base_options=BaseOptions(model_asset_path=str(self.face_model_path)),
+            base_options=BaseOptions(model_asset_buffer=self.face_model_path.read_bytes()),
             running_mode=mp_vision.RunningMode.IMAGE,
             num_faces=4,
             min_face_detection_confidence=0.5,
@@ -323,7 +325,7 @@ class VisionProcessor:
             output_facial_transformation_matrixes=True,
         )
         segmenter_options = mp_vision.ImageSegmenterOptions(
-            base_options=BaseOptions(model_asset_path=str(self.segmenter_model_path)),
+            base_options=BaseOptions(model_asset_buffer=self.segmenter_model_path.read_bytes()),
             running_mode=mp_vision.RunningMode.IMAGE,
             output_confidence_masks=True,
             output_category_mask=False,
@@ -331,7 +333,7 @@ class VisionProcessor:
         hand_options = None
         if self.hand_model_path is not None:
             hand_options = mp_vision.HandLandmarkerOptions(
-                base_options=BaseOptions(model_asset_path=str(self.hand_model_path)),
+                base_options=BaseOptions(model_asset_buffer=self.hand_model_path.read_bytes()),
                 running_mode=mp_vision.RunningMode.VIDEO,
                 num_hands=2,
                 min_hand_detection_confidence=0.35,

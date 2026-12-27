@@ -1,4 +1,5 @@
 mediapipe==0.10.35
-opencv-python==5.0.0.93
+# MediaPipe requires the contrib build. Install only one provider of cv2.
+opencv-contrib-python==5.0.0.93
 Pillow==13.0.0
 numpy==2.5.4

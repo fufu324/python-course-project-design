@@ -110,6 +110,9 @@ class M3Application(M1Application):
         self._preview_item: int | None = None
 
         super().__init__()
+        # M3 enters capture explicitly. An inherited M1 auto-start can otherwise
+        # outlive the window or restart a failed camera without a Retry click.
+        self._cancel_job("_start_worker_job")
 
         if getattr(self, "_header", None) is not None:
             self._header.pack_forget()
@@ -291,7 +294,7 @@ class M3Application(M1Application):
             self._refresh_preview_only()
 
     def _handle_runtime_ready(self) -> None:
-        if self._closing:
+        if self._closing or self._stop_event.is_set():
             return
         self._worker_state = "running"
         self._m3_worker_error = None
@@ -312,10 +315,23 @@ class M3Application(M1Application):
             self._refresh_preview_only()
             self._schedule_m3_refresh()
 
+    def _handle_worker_stopped(self) -> None:
+        super()._handle_worker_stopped()
+        if self._closing or not self._stop_event.is_set():
+            return
+        # A quick return to capture can precede the previous worker's final
+        # event. Only start the next reader after the old camera was released.
+        if self._page == "capture":
+            self._start_worker()
+
+    def _handle_gesture(self, gesture: str) -> None:
+        if self._page == "capture" and not self._stop_event.is_set():
+            super()._handle_gesture(gesture)
+
     def _poll_preview(self) -> None:
         self._poll_preview_job = None
         item = self._mailbox.take()
-        if item is not None and not self._closing:
+        if item is not None and not self._closing and not self._stop_event.is_set():
             frame, _meta = item
             self._last_preview_frame = frame
             self._m3_live_array = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -471,7 +487,8 @@ class M3Application(M1Application):
             flattened = flatten_framed_photo(rendered)
             saved = self._framed_store.save(flattened)
         except Exception as exc:
-            self._set_hint(f"成品保存失败：{exc}", timeout_ms=6000)
+            self._set_status("成品未保存", "error")
+            self._set_hint(f"成品保存失败 · 点击 Continue 重试：{exc}", timeout_ms=6000)
             return None
         self._last_framed_path = saved
         self._result_image = flattened
@@ -488,16 +505,12 @@ class M3Application(M1Application):
             saved = self._last_framed_path or self._save_framed_result()
         else:
             saved = self._save_framed_result()
-        self._set_status("已完成", "ok")
-        if replaced_index is not None:
-            if saved is not None:
+        if saved is not None:
+            self._set_status("已完成", "ok")
+            if replaced_index is not None:
                 self._set_hint(f"已替换第 {replaced_index + 1} 张 · 成品已重新生成", timeout_ms=5500)
             else:
-                self._set_hint(f"已替换第 {replaced_index + 1} 张，但成品保存失败 · 点击 Continue 重试", timeout_ms=6000)
-        elif saved is not None:
-            self._set_hint("成品已保存 · 点击 Continue 查看", timeout_ms=5000)
-        else:
-            self._set_hint("点击 Continue 查看成品并重试保存", timeout_ms=5000)
+                self._set_hint("成品已保存 · 点击 Continue 查看", timeout_ms=5000)
         self._render_page()
         self._refresh_preview_only()
 
@@ -754,6 +767,10 @@ class M3Application(M1Application):
 
     def _set_page(self, page: str) -> None:
         self._page = page
+        if page in {"home", "frame_style"} and self._worker_active:
+            self._stop_event.set()
+            self._worker_state = "stopping"
+            self._placeholder(MODEL_PLACEHOLDER)
         self._hover_id = None
         self._pressed_id = None
         if self._canvas is not None:
@@ -820,6 +837,8 @@ class M3Application(M1Application):
                 pass
         if not self._worker_active and not self._closing:
             self._start_worker()
+        elif self._stop_event.is_set():
+            self._worker_state = "starting"
         self._render_page()
         self._refresh_preview_only()
 
@@ -860,7 +879,10 @@ class M3Application(M1Application):
         if self._filled_count() < self._slot_count():
             return
         if self._last_framed_path is None or self._result_image is None:
-            self._save_framed_result()
+            if self._save_framed_result() is None:
+                return
+            self._set_status("已完成", "ok")
+            self._set_hint("成品已保存", timeout_ms=5000)
         self._cancel_capture_activity()
         self._selected_slot = None
         self._replacement_target = None

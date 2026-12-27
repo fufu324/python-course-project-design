@@ -63,6 +63,7 @@ class M3WorkflowTests(unittest.TestCase):
         ):
             app = M3Application()
             app.root.withdraw()
+            app.root.update_idletasks()
             try:
                 yield app
             finally:
@@ -208,6 +209,7 @@ class M3WorkflowTests(unittest.TestCase):
         with self._create_app(camera_class=RecordingFakeCameraReader) as app:
             self.assertEqual(app.root.title(), M3_WINDOW_TITLE)
             self.assertEqual(app._page, "home")
+            self.assertIsNone(app._start_worker_job)
             self._pump_for(app, 0.25)
             self.assertFalse(app._worker_active)
             self.assertEqual(app._worker_generation, 0)
@@ -252,6 +254,33 @@ class M3WorkflowTests(unittest.TestCase):
                 self._pump_until(app, lambda: app._worker_state == "running")
             )
             self.assertTrue(RecordingFakeCameraReader.init_records)
+
+    def test_leave_capture_releases_camera_and_fast_reentry_restarts_once(self) -> None:
+        cameras = []
+
+        class SessionCamera(FakeCameraReader):
+            def __init__(self, *args, **kwargs) -> None:
+                super().__init__(*args, **kwargs)
+                cameras.append(self)
+
+        with self._create_app(camera_class=SessionCamera) as app:
+            self._navigate_to_capture(app)
+            self.assertTrue(self._pump_until(app, lambda: app._worker_state == "running"))
+            app._leave_capture_back()
+            self.assertTrue(app._stop_event.is_set())
+            # Return before Tk can process the old worker_stopped event.
+            app._enter_capture()
+            self.assertTrue(self._pump_until(
+                app, lambda: len(cameras) == 2 and app._worker_state == "running"
+            ))
+            self.assertTrue(cameras[0].closed)
+            self.assertFalse(cameras[1].closed)
+            app._go_home()
+            self.assertTrue(self._pump_until(app, lambda: not app._worker_active))
+            self.assertTrue(cameras[1].closed)
+            self.assertEqual(len(cameras), 2)
+            self.assertIsNone(app._m3_live_array)
+            self.assertIsNone(app._last_preview_frame)
 
     def test_capture_two_slots_saves_framed_photo_and_retake_resets_session(self) -> None:
         with self._create_app() as app:

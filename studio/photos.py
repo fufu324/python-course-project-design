@@ -71,8 +71,8 @@ class PhotoStore:
                 dir=directory,
                 delete=False,
             ) as temp_file:
-                temp_file.write(encoded.tobytes())
                 temp_path = Path(temp_file.name)
+                temp_file.write(encoded.tobytes())
 
             target = directory / f"{base_name}.png"
             suffix = 2

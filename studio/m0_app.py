@@ -15,6 +15,7 @@ import numpy as np
 import tkinter as tk
 from PIL import Image, ImageTk
 
+from studio.image_io import read_image
 from studio.camera import CameraReader
 from studio.paths import (
     DEMO_BACKGROUND_PATH,
@@ -514,7 +515,7 @@ class M0Application:
             camera = CameraReader(index=0, width=WORK_WIDTH, height=WORK_HEIGHT, fps=30.0)
             camera_info = camera.info.to_dict() if camera.info else {}
 
-            replacement = cv2.imread(str(DEMO_BACKGROUND_PATH), cv2.IMREAD_COLOR)
+            replacement = read_image(DEMO_BACKGROUND_PATH, cv2.IMREAD_COLOR)
             if replacement is None:
                 raise FileNotFoundError(f"Unable to load demo background: {DEMO_BACKGROUND_PATH}")
             compositor = BackgroundCompositor(replacement, WORK_WIDTH, WORK_HEIGHT)

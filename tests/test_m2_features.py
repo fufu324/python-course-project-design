@@ -267,6 +267,28 @@ class GestureRecognitionTests(unittest.TestCase):
         controller.reset()
         self.assertIsNone(controller.update(None, 2.0))
 
+    def test_gesture_release_requires_consecutive_missing_frames(self) -> None:
+        victory = (make_hand(),)
+        palm = (make_hand(ring=True, pinky=True),)
+        for name, intermediate in (("same", victory), ("different", palm)):
+            with self.subTest(intermediate=name):
+                controller = GestureController()
+                # The cooldown elapses, but an isolated missed frame must not
+                # release the latch. Only the final pair of misses may do so.
+                frames = (
+                    [victory] * 4
+                    + [None, intermediate, None]
+                    + [victory] * 4
+                    + [None, None]
+                    + [victory] * 4
+                )
+                actions = [
+                    (index, action)
+                    for index, frame in enumerate(frames)
+                    if (action := controller.update(frame, index * 0.3)) is not None
+                ]
+                self.assertEqual(actions, [(3, GESTURE_VICTORY), (16, GESTURE_VICTORY)])
+
     def test_controller_reports_progress_trigger_and_cooldown_feedback(self) -> None:
         controller = GestureController(
             confirm_frames=3,
@@ -785,18 +807,26 @@ class M2ApplicationTests(unittest.TestCase):
     def test_worker_runs_gesture_and_writes_report_on_close(self) -> None:
         with self._create_app(vision_class=GestureVisionProcessor) as app:
             self.assertTrue(self._pump_until(app, lambda: app._worker_state == "running"))
-            app._toggle_gesture()
-            self.assertTrue(
-                self._pump_until(
-                    app,
-                    lambda: app._m2_tracker.snapshot()["gesture"]["total_triggers"] >= 1,
+            # Tk.update() can also process the 1.8 s hide timer on a busy
+            # machine. Observe the actual label when the UI handles the event.
+            displayed: list[tuple[str, str]] = []
+            handle_feedback = app._handle_gesture_feedback
+
+            def observe_feedback(event: dict) -> None:
+                handle_feedback(event)
+                label = app._gesture_feedback_label
+                if event.get("phase") == "triggered" and label is not None:
+                    displayed.append((str(label.cget("text")), label.winfo_manager()))
+
+            with patch.object(app, "_handle_gesture_feedback", observe_feedback):
+                app._toggle_gesture()
+                self.assertTrue(
+                    self._pump_until(
+                        app,
+                        lambda: app._m2_tracker.snapshot()["gesture"]["total_triggers"] >= 1,
+                    )
                 )
-            )
-            self.assertIsNotNone(app._gesture_feedback_label)
-            self.assertTrue(
-                str(app._gesture_feedback_label.cget("text")).startswith("已识别：")
-            )
-            self.assertEqual(app._gesture_feedback_label.winfo_manager(), "place")
+            self.assertIn(("已识别：比 V", "place"), displayed)
             app._select_countdown(3)
             app._on_capture_click()
             self.assertEqual(app._m2_tracker.snapshot()["countdown_starts"], 1)

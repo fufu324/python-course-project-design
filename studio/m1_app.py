@@ -18,6 +18,7 @@ import numpy as np
 from PIL import Image, ImageOps, ImageTk
 from tkinter import filedialog, messagebox
 
+from studio.image_io import read_image
 from studio.app_metadata import HEADER_SUBTITLE, WINDOW_TITLE
 from studio.camera import CameraError, CameraReader
 from studio.collage import (
@@ -99,6 +100,7 @@ RECENT_PHOTO_LIMIT = 3
 RECENT_THUMB_SIZE = (68, 38)
 BACKGROUND_MODE_CYCLE = ("replace", "blur", "original")
 RAIL_WIDTH = 430
+BACKGROUNDS_PER_PAGE = 3
 RAIL_GAP = 24
 WINDOW_MARGIN = 24
 STATUS_STRIP_HEIGHT = 58
@@ -961,7 +963,22 @@ class M1Application:
         return label
 
     def _build_background_section(self, parent: tk.Widget) -> None:
-        self._section_label(parent, "背景")
+        heading = tk.Frame(parent, bg=PANEL_COLOR)
+        heading.pack(fill=tk.X)
+        tk.Label(
+            heading, text="背景", bg=PANEL_COLOR, fg=INK_COLOR, font=_font(10, "bold"),
+        ).pack(side=tk.LEFT)
+        self._background_page_buttons: list[tk.Button] = []
+        for start in range(0, len(BACKGROUNDS), BACKGROUNDS_PER_PAGE):
+            end = min(start + BACKGROUNDS_PER_PAGE, len(BACKGROUNDS))
+            page = start // BACKGROUNDS_PER_PAGE
+            button = tk.Button(
+                heading, text=f"{start + 1}–{end}", relief=tk.FLAT, bd=0,
+                padx=self._s(8), pady=0, font=_font(8, "bold"), cursor="hand2",
+                command=lambda index=page: self._show_background_page(index),
+            )
+            button.pack(side=tk.LEFT, padx=(self._s(8), 0))
+            self._background_page_buttons.append(button)
         mode_row = tk.Frame(parent, bg=PANEL_COLOR)
         mode_row.pack(fill=tk.X, pady=(3, 4))
         for index, (mode, label) in enumerate(
@@ -992,7 +1009,8 @@ class M1Application:
 
         cards = tk.Frame(parent, bg=PANEL_COLOR)
         cards.pack(fill=tk.X)
-        for column, option in enumerate(BACKGROUNDS):
+        for index, option in enumerate(BACKGROUNDS):
+            column = index % BACKGROUNDS_PER_PAGE
             thumbnail = self._make_background_thumbnail(
                 option.path,
                 (self._s(102), self._s(55)),
@@ -1007,7 +1025,7 @@ class M1Application:
             card.grid(
                 row=0,
                 column=column,
-                padx=(0, self._s(7)) if column < len(BACKGROUNDS) - 1 else 0,
+                padx=(0, self._s(7)) if column < BACKGROUNDS_PER_PAGE - 1 else 0,
                 sticky="nsew",
             )
             cards.grid_columnconfigure(column, weight=1, uniform="background-card")
@@ -1030,6 +1048,27 @@ class M1Application:
                 "labels": (image_label, name_label),
                 "name": name_label,
             }
+        self._reveal_background(self._settings_snapshot().background_id)
+
+    def _reveal_background(self, background_id: str) -> None:
+        for index, option in enumerate(BACKGROUNDS):
+            if option.id == background_id:
+                self._show_background_page(index // BACKGROUNDS_PER_PAGE)
+                break
+
+    def _show_background_page(self, page: int) -> None:
+        # grid_remove preserves the column, padding and bindings for each card.
+        for index, option in enumerate(BACKGROUNDS):
+            card = self._background_cards[option.id]["card"]
+            if index // BACKGROUNDS_PER_PAGE == page:
+                card.grid()
+            else:
+                card.grid_remove()
+        for index, button in enumerate(self._background_page_buttons):
+            button.configure(
+                bg=PRIMARY_COLOR if index == page else CARD_BG,
+                fg="#FFFFFF" if index == page else INK_COLOR,
+            )
 
     def _build_accessory_section(self, parent: tk.Widget) -> None:
         heading = tk.Frame(parent, bg=PANEL_COLOR)
@@ -1673,6 +1712,7 @@ class M1Application:
             return
         if self._block_composition_change():
             return
+        self._reveal_background(background_id)
         self._apply_settings(
             replace(
                 self._settings_snapshot(),
@@ -2245,7 +2285,7 @@ class M1Application:
             self._post("status", generation, text=ASSET_LOAD_HINT)
             compositors: dict[str, BackgroundCompositor] = {}
             for option in BACKGROUNDS:
-                replacement = cv2.imread(str(option.path), cv2.IMREAD_COLOR)
+                replacement = read_image(option.path, cv2.IMREAD_COLOR)
                 if replacement is None:
                     raise FileNotFoundError(f"Unable to load background asset: {option.path}")
                 compositors[option.id] = BackgroundCompositor(

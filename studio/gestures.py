@@ -140,6 +140,8 @@ class GestureController:
             )
             return None
 
+        # Release requires consecutive misses, even when the gesture changes.
+        self._absence_frames = 0
         if detected == self._candidate:
             self._candidate_frames += 1
         else:
@@ -193,7 +195,6 @@ class GestureController:
             return None
 
         self._latched_gesture = detected
-        self._absence_frames = 0
         self._last_triggered_at = current_time
         self._feedback = GestureFeedback(
             phase="triggered",

@@ -278,9 +278,9 @@ class SettingsStore:
                 dir=self.path.parent,
                 delete=False,
             ) as temp_file:
+                temp_path = Path(temp_file.name)
                 json.dump(normalized.to_dict(), temp_file, ensure_ascii=False, indent=2)
                 temp_file.write("\n")
-                temp_path = Path(temp_file.name)
             os.replace(temp_path, self.path)
         finally:
             if temp_path is not None and temp_path.exists():
