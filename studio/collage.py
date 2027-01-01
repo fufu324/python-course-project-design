@@ -410,8 +410,8 @@ class CollageStore:
                 dir=directory,
                 delete=False,
             ) as temp_file:
-                rgb.save(temp_file, format="PNG", optimize=True)
                 temp_path = Path(temp_file.name)
+                rgb.save(temp_file, format="PNG", optimize=True)
 
             target = directory / f"{base_name}.png"
             suffix = 2

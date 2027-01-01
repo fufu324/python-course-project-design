@@ -3,7 +3,11 @@ from __future__ import annotations
 import os
 import time
 import tkinter as tk
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
+from tkinter import filedialog
 from typing import Any
 
 import cv2
@@ -11,7 +15,9 @@ import numpy as np
 from PIL import Image, ImageTk
 
 from studio import m3_ui
+from studio.app_metadata import M3_WINDOW_TITLE
 from studio.catalog import ACCESSORIES, BACKGROUNDS, get_background
+from studio.collage import MAX_ZOOM, MIN_ZOOM, ZOOM_STEP, CollageStore, CollageView, get_collage_template
 from studio.frames import (
     FRAME_TYPES,
     FramedPhotoStore,
@@ -22,6 +28,7 @@ from studio.frames import (
     styles_for_type,
 )
 from studio.m1_app import M1Application, FLASH_ALPHAS, FLASH_STEP_MS
+from studio.m3_collage import CollageDraft, load_photo, save_collage
 from studio.paths import COLLAGES_DIR
 from studio.settings import active_accessory_ids, selected_accessory_ids
 
@@ -74,6 +81,15 @@ class M3Application(M1Application):
         self._m3_scale_x = 1.0
         self._m3_scale_y = 1.0
         self._page = "home"
+        self._draft: CollageDraft | None = None
+        self._show_saved = False
+        self._sources: list[tuple[str, Path]] = []
+        self._busy: str | None = None
+        self._collage_job: str | None = None
+        self._drag_origin = (0, 0, CollageView())
+        self._collage_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="m3-collage")
+        self._dialog: m3_ui.Dialog | None = None
+        self._dialog_action: Callable[[], None] | None = None
         self._guide_return_page = "home"
         self._guide_ack_page = "frame_type"
         self._selected_type_id = "solo"
@@ -116,6 +132,7 @@ class M3Application(M1Application):
         if getattr(self, "_body", None) is not None:
             self._body.pack_forget()
         self.root.title(M3_WINDOW_TITLE)
+        self.root.protocol("WM_DELETE_WINDOW", self._request_exit)
         self.root.configure(bg="#FFF6F3")
         self.root.resizable(False, False)
         self._m3_center_window()
@@ -149,6 +166,7 @@ class M3Application(M1Application):
         original_play = self._shutter_sound._play_sound
         self._shutter_sound._play_sound = self._m3_play_sound_wrapper(original_play)
         self._framed_store = FramedPhotoStore(COLLAGES_DIR)
+        self._collage_store = CollageStore(COLLAGES_DIR)
         self._m3_refresh_recent()
         self._m3_bind_shortcuts()
         self._m3_ready = True
@@ -232,6 +250,7 @@ class M3Application(M1Application):
 
     def _cancel_polling(self, *, keep_events: bool) -> None:
         self._cancel_job("_m3_refresh_job")
+        self._cancel_job("_collage_job")
         super()._cancel_polling(keep_events=keep_events)
 
     def _set_status(self, text: str, tone: str = "neutral") -> None:
@@ -265,10 +284,42 @@ class M3Application(M1Application):
                 self._schedule_m3_refresh()
 
     def _show_action_error(self, title: str, message: str, *, parent: tk.Misc | None = None) -> None:
+        if self._m3_ready:
+            self._show_dialog(m3_ui.Dialog(title, message))
+        else:
+            super()._show_action_error(title, message, parent=parent)
+
+    def _show_dialog(self, dialog: m3_ui.Dialog, action: Callable[[], None] | None = None) -> None:
         if self._closing:
             return
-        self._m3_worker_error = None
-        self._set_hint(f"{title}：{message}", timeout_ms=5000)
+        self._dialog = dialog
+        self._dialog_action = action
+        self._hover_id = self._pressed_id = None
+        self._render_page()
+
+    def _dismiss_dialog(self, *, confirm: bool) -> None:
+        action = self._dialog_action
+        self._dialog = None
+        self._dialog_action = None
+        self._hover_id = self._pressed_id = None
+        if confirm and action is not None:
+            action()
+        else:
+            self._render_page()
+
+    def _request_exit(self) -> None:
+        if self._closing or self._dialog is not None or self._busy:
+            return
+        self._cancel_capture_activity()
+        self._close_m3_photo_viewer()
+        self._show_dialog(
+            m3_ui.Dialog("退出拍照工作室？", "未保存的编辑将丢失，已保存的照片和成品会保留。", "确认退出"),
+            self._on_window_close,
+        )
+
+    def _handle_gesture(self, gesture: str) -> None:
+        if self._page == "capture" and self._dialog is None and self._m3_viewer_window is None:
+            super()._handle_gesture(gesture)
 
     def _sync_countdown_overlay(self) -> None:
         return
@@ -307,10 +358,9 @@ class M3Application(M1Application):
         super()._handle_worker_error(event)
         self._m3_worker_error = str(event.get("message", "预览启动失败。"))
         self._m3_live_array = None
-        self._m3_placeholder_text = self._placeholder_text or self._m3_worker_error
-        if self._m3_ready and self._page == "capture":
-            self._refresh_preview_only()
-            self._schedule_m3_refresh()
+        self._m3_placeholder_text = "预览不可用，请检查设备或模型后点击 Retry。"
+        if self._m3_ready and self._page == "capture" and self._dialog is None:
+            self._show_action_error("实时预览不可用", self._m3_worker_error + "\n检查设备或模型后，点击 Retry 重试。")
 
     def _poll_preview(self) -> None:
         self._poll_preview_job = None
@@ -471,7 +521,7 @@ class M3Application(M1Application):
             flattened = flatten_framed_photo(rendered)
             saved = self._framed_store.save(flattened)
         except Exception as exc:
-            self._set_hint(f"成品保存失败：{exc}", timeout_ms=6000)
+            self._show_action_error("成品保存失败", f"照片已保留，点击 Continue 重试。\n{exc}")
             return None
         self._last_framed_path = saved
         self._result_image = flattened
@@ -683,6 +733,17 @@ class M3Application(M1Application):
                 replacement_slot=self._replacement_target,
             )
             self._deck_scroll[self._deck_tab] = resolved_scroll
+        elif page == "collage" and self._draft:
+            try:
+                scene = m3_ui.build_collage_scene(
+                    self._draft, self._sources, hover=hover, pressed=pressed,
+                    sound_enabled=self._m3_sound_enabled, busy=self._busy, show_saved=self._show_saved,
+                )
+            except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                self._busy = None
+                self._leave_collage()
+                self._show_action_error("拼贴模板无法显示", str(exc))
+                return
         elif page == "result":
             style = get_frame_style(self._selected_style_id)
             frame_type = get_frame_type(style.type_id)
@@ -698,10 +759,14 @@ class M3Application(M1Application):
         else:
             scene = m3_ui.build_home_scene(hover=hover, sound_enabled=self._m3_sound_enabled)
 
+        if self._dialog is not None:
+            if page == "capture":
+                scene.image.paste(self._current_preview(), m3_ui.PREVIEW_BOX[:2])
+            scene = m3_ui.build_dialog_scene(scene.image, self._dialog, hover=hover, pressed=pressed)
         self._hotspots = scene.hotspots
         self._m3_base_photo = ImageTk.PhotoImage(self._m3_scale_scene_image(scene.image))
         self._canvas.itemconfigure(self._base_item, image=self._m3_base_photo)
-        if page == "capture":
+        if page == "capture" and self._dialog is None:
             self._refresh_preview_only()
         else:
             self._canvas.itemconfigure(self._preview_item, state=tk.HIDDEN)
@@ -709,6 +774,12 @@ class M3Application(M1Application):
     def _refresh_preview_only(self) -> None:
         if not self._m3_ready or self._closing or self._canvas is None or self._page != "capture":
             return
+        if self._dialog is not None:
+            return
+        self._m3_preview_photo = ImageTk.PhotoImage(self._m3_scale_preview_image(self._current_preview()))
+        self._canvas.itemconfigure(self._preview_item, image=self._m3_preview_photo, state=tk.NORMAL)
+
+    def _current_preview(self) -> Image.Image:
         style_id = self._session_style_id or self._selected_style_id
         total = self._slot_count()
         complete = total > 0 and self._filled_count() >= total
@@ -730,7 +801,7 @@ class M3Application(M1Application):
                 and self._replacement_target is None
             ):
                 hover_slot = candidate
-        preview = m3_ui.build_preview_image(
+        return m3_ui.build_preview_image(
             style_id=style_id,
             live_image=self._m3_live_array,
             slot_images=slot_arrays,
@@ -744,10 +815,6 @@ class M3Application(M1Application):
             replacement_slot=self._replacement_target,
             hover_slot=hover_slot,
         )
-        self._m3_preview_photo = ImageTk.PhotoImage(
-            self._m3_scale_preview_image(preview)
-        )
-        self._canvas.itemconfigure(self._preview_item, image=self._m3_preview_photo, state=tk.NORMAL)
 
     # ------------------------------------------------------------------
     # Navigation
@@ -860,7 +927,8 @@ class M3Application(M1Application):
         if self._filled_count() < self._slot_count():
             return
         if self._last_framed_path is None or self._result_image is None:
-            self._save_framed_result()
+            if self._save_framed_result() is None:
+                return
         self._cancel_capture_activity()
         self._selected_slot = None
         self._replacement_target = None
@@ -888,6 +956,10 @@ class M3Application(M1Application):
         if self._closing:
             return
         x, y = self._m3_window_point(int(event.x), int(event.y))
+        if (self._page == "collage" and self._pressed_id
+                and self._pressed_id.startswith(("collage_slot:", "collage_zoom"))):
+            self._drag_collage(x, y)
+            return
         hit = self._hit_test(x, y)
         hotspot_id = hit.id if hit is not None and hit.enabled else None
         if hotspot_id == self._hover_id:
@@ -910,6 +982,12 @@ class M3Application(M1Application):
         x, y = self._m3_window_point(int(event.x), int(event.y))
         hit = self._hit_test(x, y)
         self._pressed_id = hit.id if hit is not None and hit.enabled else None
+        if self._page == "collage" and self._draft and self._pressed_id:
+            if self._pressed_id.startswith("collage_slot:"):
+                self._draft.selected = int(self._pressed_id.split(":")[1])
+                self._drag_origin = x, y, self._draft.view
+            elif self._pressed_id == "collage_zoom":
+                self._drag_collage(x, y)
         if self._pressed_id == "capture_primary" and self._page == "capture":
             total = self._slot_count()
             if (
@@ -925,8 +1003,12 @@ class M3Application(M1Application):
         if self._closing:
             return
         pressed = self._pressed_id
-        self._pressed_id = None
         x, y = self._m3_window_point(int(event.x), int(event.y))
+        if self._page == "collage" and pressed and pressed.startswith(("collage_slot:", "collage_zoom")):
+            self._drag_collage(x, y)
+            self._pressed_id = None
+            return
+        self._pressed_id = None
         hit = self._hit_test(x, y)
         released_on_same = hit is not None and hit.enabled and hit.id == pressed
         if pressed == "capture_primary" and self._page == "capture":
@@ -943,10 +1025,14 @@ class M3Application(M1Application):
             self._render_page()
 
     def _activate_hotspot(self, hotspot_id: str) -> None:
-        if self._closing:
+        if self._closing or self._busy:
+            return
+        if self._dialog is not None:
+            if hotspot_id in {"dialog_ok", "dialog_cancel"}:
+                self._dismiss_dialog(confirm=hotspot_id == "dialog_ok")
             return
         if hotspot_id == "global_close":
-            self._on_window_close()
+            self._request_exit()
             return
         if hotspot_id == "global_sound":
             self._m3_sound_enabled = not self._m3_sound_enabled
@@ -985,6 +1071,8 @@ class M3Application(M1Application):
             elif hotspot_id == "select":
                 if self._selected_type_id is not None:
                     self._show_frame_style()
+                else:
+                    self._show_action_error("尚未选择相框格数", "请先点击一张卡片，再继续。")
             return
         if page == "frame_style":
             if hotspot_id.startswith("style:"):
@@ -994,9 +1082,14 @@ class M3Application(M1Application):
             elif hotspot_id == "enter":
                 if self._selected_style_id is not None:
                     self._enter_capture()
+                else:
+                    self._show_action_error("尚未选择相框样式", "请先点击一张卡片，再继续。")
             return
         if page == "capture":
             self._activate_capture_hotspot(hotspot_id)
+            return
+        if page == "collage":
+            self._activate_collage(hotspot_id)
             return
         if page == "result":
             if hotspot_id == "result_collage":
@@ -1020,6 +1113,8 @@ class M3Application(M1Application):
             self._leave_capture_back()
         elif page == "result":
             self._set_page("capture")
+        elif page == "collage":
+            self._collage_back()
         elif page == "guide":
             self._leave_guide(to_ack=False)
 
@@ -1262,15 +1357,184 @@ class M3Application(M1Application):
         self._deck_scroll[self._deck_tab] = current
 
     def _open_m3_collage(self) -> None:
-        source = self._last_framed_path
-        if source is None:
-            source = self._last_photo_path
-        if source is None and self._m3_recent_paths:
-            source = self._m3_recent_paths[0]
-        try:
-            self._open_collage_window(source)
-        except Exception as exc:
-            self._show_action_error("无法打开趣味拼贴", str(exc))
+        if self._page not in {"capture", "result"} or self._dialog is not None:
+            return
+        if self._composition_change_locked() or self._burst_stopping:
+            self._set_hint("请在拍摄和保存结束后进入拼贴。", timeout_ms=2200)
+            return
+        draft = CollageDraft(self._page)
+        self._draft = draft
+        self._sources = []
+        if self._last_framed_path:
+            self._sources.append(("当前成品", self._last_framed_path))
+        recent = [p for p in (self._last_photo_path, *self._m3_recent_paths) if p]
+        for i, path in enumerate(list(dict.fromkeys(recent))[:3]):
+            self._sources.append((f"最近 {i + 1}", path))
+        self._show_saved = False
+        if self._last_framed_path and self._result_image is not None:
+            draft.replace(self._last_framed_path, self._result_image)
+            draft.dirty = False
+        self._set_page("collage")
+        if self._page == "collage" and self._sources and not any(draft.images):
+            self._load_m3_photo(self._sources[0][1], initial=True)
+
+    def _leave_collage(self) -> None:
+        if not self._draft or self._busy:
+            return
+        target = self._draft.return_page
+        self._draft = None
+        self._sources = []
+        self._show_saved = False
+        self._set_page(target)
+
+    def _collage_back(self) -> None:
+        if self._show_saved:
+            self._show_saved = False
+            self._render_page()
+        elif self._draft and self._draft.dirty:
+            self._show_dialog(
+                m3_ui.Dialog("放弃本次编辑？", "返回后不会保留未保存的拼贴，原照片不受影响。", "放弃并返回"),
+                self._leave_collage,
+            )
+        else:
+            self._leave_collage()
+
+    def _run_collage_job(
+        self, label: str, failure: str, work: Callable[[], Any], finish: Callable[[Any], None],
+    ) -> None:
+        """Freeze the draft and poll from Tk. Workers never call the Tk interpreter."""
+        if self._busy:
+            return
+        self._busy = label
+        self._pressed_id = self._hover_id = None
+        self._render_page()
+        if self._draft is None:
+            self._busy = None
+            return
+        future = self._collage_executor.submit(work)
+
+        def poll() -> None:
+            self._collage_job = None
+            if self._closing:
+                return
+            if not future.done():
+                self._collage_job = self.root.after(30, poll)
+                return
+            self._busy = None
+            try:
+                result = future.result()
+            except Exception as exc:
+                self._show_action_error(failure, f"当前拼贴已保留，可重新尝试。\n{exc}")
+                return
+            finish(result)
+            self._render_page()
+
+        self._collage_job = self.root.after(30, poll)
+
+    def _load_m3_photo(self, path: Path, *, initial: bool = False) -> None:
+        draft = self._draft
+        if not draft:
+            return
+
+        def assign(image: Image.Image) -> None:
+            draft.replace(path, image)
+            draft.dirty = not initial
+
+        if path == self._last_framed_path and self._result_image is not None:
+            assign(self._result_image)
+            self._render_page()
+        else:
+            self._run_collage_job("正在读取照片…", "无法读取照片", lambda: load_photo(path), assign)
+
+    def _save_m3_collage(self) -> None:
+        draft = self._draft
+        if not draft or self._busy:
+            return
+        if None in draft.photos:
+            self._show_action_error("还有空格", "请选中空格，再从最近照片或本地图片中选图。")
+            return
+        if draft.saved:
+            self._show_saved = True
+            self._render_page()
+            return
+        template, photos, views = draft.template, draft.photos, tuple(draft.views)
+        store = self._collage_store
+
+        def saved(result: tuple[Path, Image.Image]) -> None:
+            draft.saved = result
+            draft.dirty = False
+            self._show_saved = True
+
+        self._run_collage_job(
+            "正在保存拼贴…", "拼贴保存失败",
+            lambda: save_collage(store, template, photos, views), saved,
+        )
+
+    def _clear_collage(self) -> None:
+        if self._draft:
+            self._draft.clear()
+            self._render_page()
+
+    def _activate_collage(self, key: str) -> None:
+        draft = self._draft
+        if draft is None or self._busy:
+            return
+        if self._show_saved:
+            if key == "collage_done":
+                self._leave_collage()
+            elif key == "collage_edit":
+                self._collage_back()
+            elif key == "collage_folder":
+                self._open_framed_folder()
+            return
+        if key.startswith("template:"):
+            draft.switch(get_collage_template(key.split(":")[1]))
+        elif key.startswith("collage_slot:"):
+            draft.selected = int(key.split(":")[1])
+        elif key.startswith("source:"):
+            self._load_m3_photo(self._sources[int(key.split(":")[1])][1])
+            return
+        elif key == "collage_local":
+            try:
+                path = filedialog.askopenfilename(
+                    parent=self.root, title="选择拼贴照片",
+                    filetypes=(("图片文件", "*.png *.jpg *.jpeg *.bmp *.webp"), ("所有文件", "*.*")),
+                )
+            except tk.TclError as exc:
+                self._show_action_error("无法选择照片", str(exc))
+                return
+            if path:
+                self._load_m3_photo(Path(path))
+                return
+        elif key == "collage_delete" and draft.images[draft.selected] is not None:
+            draft.replace(None, None)
+        elif key == "collage_clear" and any(draft.images):
+            self._show_dialog(
+                m3_ui.Dialog("清空拼贴？", "所有模板的照片和取景都会清空，原文件会保留。", "确认清空"),
+                self._clear_collage,
+            )
+            return
+        elif key == "collage_reset":
+            draft.adjust(CollageView())
+        elif key == "collage_save":
+            self._save_m3_collage()
+            return
+        self._render_page()
+
+    def _drag_collage(self, x: int, y: int) -> None:
+        draft = self._draft
+        if not draft or not self._pressed_id:
+            return
+        if self._pressed_id == "collage_zoom":
+            left, _, right, _ = m3_ui.ZOOM_TRACK
+            zoom = MIN_ZOOM + (MAX_ZOOM - MIN_ZOOM) * (x - left) / (right - left)
+            draft.adjust(replace(draft.view, zoom=zoom))
+        elif self._pressed_id.startswith("collage_slot:"):
+            x0, y0, view = self._drag_origin
+            _, _, scale = m3_ui.collage_layout(draft.template)
+            draft.adjust(CollageView(view.zoom, view.pan_x + (x - x0) / scale, view.pan_y + (y - y0) / scale))
+        self._schedule_m3_refresh()
+
 
     def _open_framed_folder(self) -> None:
         try:
@@ -1288,13 +1552,25 @@ class M3Application(M1Application):
     # Mouse wheel, keyboard and photo viewer
 
     def _on_mouse_wheel(self, event: tk.Event) -> str:
-        if self._closing:
+        if self._closing or self._dialog is not None:
             return "break"
         delta = int(getattr(event, "delta", 0) or 0)
         if delta == 0:
             return "break"
         direction = -1 if delta > 0 else 1
-        if self._page == "frame_type":
+        if self._page == "collage" and self._draft and not self._show_saved and not self._busy:
+            x, y = self._m3_window_point(getattr(event, "x", 0), getattr(event, "y", 0))
+            hit = self._hit_test(x, y)
+            previous = self._draft.selected
+            if hit and hit.id.startswith("collage_slot:"):
+                self._draft.selected = int(hit.id.split(":")[1])
+            view = self._draft.view
+            self._draft.adjust(replace(view, zoom=view.zoom - direction * ZOOM_STEP))
+            if previous != self._draft.selected:
+                self._render_page()
+            else:
+                self._schedule_m3_refresh()
+        elif self._page == "frame_type":
             step = 144
             self._type_scroll = max(0, min(self._type_scroll + direction * step, m3_ui.max_type_scroll(len(FRAME_TYPES))))
             self._render_page()
@@ -1322,7 +1598,7 @@ class M3Application(M1Application):
         self.root.focus_set()
 
     def _on_key_release_space(self, event: tk.Event) -> str:
-        if self._closing or self._page != "capture":
+        if self._closing or self._dialog is not None or self._page != "capture":
             return "break"
         if self._shortcut_blocked() or self._capture_hold_source != "space":
             return "break"
@@ -1336,10 +1612,14 @@ class M3Application(M1Application):
         return "break"
 
     def _on_key_press(self, event: tk.Event) -> str:
-        if self._closing:
+        if self._closing or self._busy:
             return "break"
         key = str(getattr(event, "keysym", "")).lower()
         page = self._page
+        if self._dialog is not None:
+            if key in {"escape", "backspace"} or (key == "return" and not self._dialog.confirm):
+                self._dismiss_dialog(confirm=False)
+            return "break"
         if key == "f1":
             if page in {"home", "guide"}:
                 return "break"
@@ -1364,8 +1644,7 @@ class M3Application(M1Application):
                 self._handle_back()
                 return "break"
             if key == "return":
-                if self._selected_type_id is not None:
-                    self._show_frame_style()
+                self._activate_hotspot("select")
                 return "break"
             if key in {"left", "right"}:
                 self._move_type_selection(-1 if key == "left" else 1)
@@ -1375,12 +1654,17 @@ class M3Application(M1Application):
                 self._handle_back()
                 return "break"
             if key == "return":
-                if self._selected_style_id is not None:
-                    self._enter_capture()
+                self._activate_hotspot("enter")
                 return "break"
             if key in {"left", "right"}:
                 self._move_style_selection(-1 if key == "left" else 1)
                 return "break"
+        elif page == "collage":
+            if key in {"escape", "backspace"}:
+                self._collage_back()
+            elif key == "delete":
+                self._activate_collage("collage_delete")
+            return "break"
         elif page == "result":
             if key in {"escape", "backspace"}:
                 self._handle_back()
@@ -1554,6 +1838,8 @@ class M3Application(M1Application):
                 pass
 
     def _on_window_close(self) -> None:
+        self._collage_executor.shutdown(wait=False, cancel_futures=True)
+        self._draft = None
         self._close_m3_photo_viewer()
         super()._on_window_close()
 
@@ -1562,4 +1848,3 @@ def m3_ui_work_area(root: tk.Misc) -> tuple[int, int, int, int]:
     from studio.m1_app import get_screen_work_area
 
     return get_screen_work_area(root)
-from studio.app_metadata import M3_WINDOW_TITLE

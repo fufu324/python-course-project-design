@@ -8,6 +8,8 @@ from PIL import Image
 
 from studio import m3_ui
 from studio.catalog import ACCESSORIES, BACKGROUNDS
+from studio.collage import COLLAGE_TEMPLATES
+from studio.m3_collage import CollageDraft
 from studio.frames import FRAME_STYLES, FRAME_TYPES, get_frame_type, styles_for_type
 from studio.settings import AppSettings
 
@@ -55,6 +57,28 @@ def _capture_scene(
 
 
 class M3SceneTests(unittest.TestCase):
+    def test_collage_layout_empty_filled_and_locked_controls(self) -> None:
+        draft = CollageDraft("capture")
+        for template in COLLAGE_TEMPLATES:
+            draft.switch(template)
+            draft.clear()
+            scene = m3_ui.build_collage_scene(draft, [])
+            self.assertEqual(scene.image.size, SCENE_SIZE)
+            controls = _hotspots(scene)
+            self.assertTrue(controls["collage_local"].enabled)
+            self.assertFalse(controls["collage_save"].enabled)
+            self.assertFalse(controls["collage_delete"].enabled)
+            self.assertFalse(controls["collage_zoom"].enabled)
+            for i in range(len(template.openings)):
+                left, top, right, bottom = controls[f"collage_slot:{i}"].box
+                self.assertTrue(105 < left < right < 651 and 182 < top < bottom < 768)
+                draft.replace(Path("test.png"), Image.new("RGB", (90, 60), "red"))
+            ready = _hotspots(m3_ui.build_collage_scene(draft, []))
+            self.assertTrue(ready["collage_save"].enabled)
+            self.assertTrue(ready["collage_zoom"].enabled)
+            busy = m3_ui.build_collage_scene(draft, [], busy="正在保存拼贴…")
+            self.assertTrue(all(not h.enabled for h in busy.hotspots))
+
     def test_frame_parity_catalog_keeps_nine_backgrounds_and_eight_ar_items(self) -> None:
         self.assertEqual(len(BACKGROUNDS), 9)
         self.assertEqual(len(ACCESSORIES), 8)
@@ -151,6 +175,8 @@ class M3SceneTests(unittest.TestCase):
 
         pending, _ = _capture_scene(capture_pending=True)
         self.assertFalse(_hotspots(pending)["capture_primary"].enabled)
+        for scene in (countdown, burst, pending):
+            self.assertFalse(_hotspots(scene)["collage"].enabled)
 
         complete, _ = _capture_scene(filled=2)
         self.assertTrue(_hotspots(complete)["capture_primary"].enabled)

@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 
 from studio.catalog import ACCESSORIES, BACKGROUNDS, get_accessory, get_background
+from studio.collage import COLLAGE_TEMPLATES, MAX_ZOOM, MIN_ZOOM, CollageTemplate
 from studio.frames import (
     FRAME_TYPES,
     FrameOpening,
@@ -26,6 +27,7 @@ from studio.frames import (
     styles_for_type,
     trimmed_frame_art,
 )
+from studio.m3_collage import CollageDraft
 from studio.paths import ACCESSORIES_DIR, BACKGROUNDS_DIR, UI_ASSETS_DIR
 from studio.settings import AppSettings, active_accessory_ids
 
@@ -355,7 +357,19 @@ def _home_base() -> Image.Image:
 
 @lru_cache(maxsize=1)
 def _guide_base() -> Image.Image:
-    return _asset(str(UI_ASSETS_DIR / "guide.png"), (WIDTH, HEIGHT))
+    page = _asset(str(UI_ASSETS_DIR / "guide.png"), (WIDTH, HEIGHT)).copy()
+    # Keep the artwork and draw the current instructions as editable text.
+    draw = ImageDraw.Draw(page)
+    for y, lines in (
+        (295, ("选相框 → 拍照 → 查看成品 → 趣味拼贴（可选）",)),
+        (650, ("单张重拍只替换选中的照片，整组重拍会清空所有拍摄格。",
+               "拼贴时先点格子，再选照片。拖动取景，滚轮或滑杆缩放。",
+               "填满后保存拼贴，按 Esc 返回。")),
+    ):
+        draw.rectangle((362, y - 13, 950, y + 25 * len(lines) - 12), fill=page.getpixel((364, y)))
+        for i, line in enumerate(lines):
+            draw.text((656, y + 25 * i), line, font=_font(FONT_SANS, 16), fill=INK_DARK, anchor="mm")
+    return page
 
 
 def build_home_scene(
@@ -1159,6 +1173,7 @@ def _draw_bottom_deck(
     complete: bool,
     countdown_remaining: int | None,
     burst_active: bool,
+    capture_pending: bool,
     hover: str | None,
     recent_paths: Sequence[Path],
 ) -> tuple[list[Hotspot], int]:
@@ -1187,7 +1202,7 @@ def _draw_bottom_deck(
         draw.text((x + w / 2, y + h / 2 - 1), label, font=_sfont(FONT_SANS_B, 16), fill=text_fill, anchor="mm")
         hotspots.append(Hotspot(f"deck_tab:{tab}", (x, y, x + w, y + h), not (locked and not selected)))
 
-    collage_enabled = not (countdown_remaining is not None or burst_active)
+    collage_enabled = not (countdown_remaining is not None or burst_active or capture_pending)
     collage_disabled = not collage_enabled
     cfill = (255, 245, 248, 158) if collage_disabled else ((255, 255, 255, 232) if hover == "collage" else (255, 255, 255, 188))
     ctext = (193, 154, 164, 255) if collage_disabled else INK_DARK
@@ -1477,6 +1492,7 @@ def build_capture_scene(
         settings,
         deck_tab=deck_tab,
         deck_scroll=deck_scroll,
+        capture_pending=capture_pending,
         complete=complete,
         countdown_remaining=countdown_remaining,
         burst_active=burst_active,
@@ -1896,3 +1912,218 @@ def _draw_slot_highlight(
         fill=text_fill,
         anchor="mm",
     )
+
+
+@dataclass(frozen=True)
+class Dialog:
+    title: str
+    message: str
+    confirm: str | None = None
+
+
+def _button_state(key: str, hover: str | None, pressed: str | None, enabled: bool = True) -> str:
+    if not enabled:
+        return "disabled"
+    if pressed == key:
+        return "pressed"
+    return "hover" if hover == key else "enabled"
+
+
+def build_dialog_scene(
+    base: Image.Image, dialog: Dialog, *, hover: str | None = None, pressed: str | None = None,
+) -> Scene:
+    """Only the modal controls receive input while the original page is dimmed."""
+    page = Image.alpha_composite(base.convert("RGBA"), Image.new("RGBA", base.size, (70, 30, 48, 105)))
+    box = (356, 298, 924, 604)
+    _soft_shadow(page, box, 30, blur=18, alpha=90)
+    draw = ImageDraw.Draw(page)
+    draw.rounded_rectangle(box, radius=30, fill=CARD_BG, outline=WHITE, width=4)
+    draw.rounded_rectangle((570, 289, 710, 311), radius=3, fill=BUTTON_PINK)
+    draw.text((640, 358), dialog.title, font=_font(FONT_SANS_B, 26), fill=DEEP_ROSE, anchor="mm")
+    font = _font(FONT_SANS, 17)
+    lines = [""]
+    for char in dialog.message.strip()[:240]:
+        if char == "\n" or draw.textlength(lines[-1] + char, font=font) > 476:
+            lines.append("")
+        if char != "\n":
+            lines[-1] += char
+    if len(lines) > 4:
+        lines = lines[:4]
+        lines[-1] = _fit_text(draw, lines[-1] + "…", 476, font)
+    for i, line in enumerate(lines):
+        draw.text((640, 442 + (i - (len(lines) - 1) / 2) * 26), line, font=font, fill=INK, anchor="mm")
+    controls = []
+    if dialog.confirm:
+        draw_secondary_button(page, 536, 548, "取消", width=184, height=50,
+                              state=_button_state("dialog_cancel", hover, pressed))
+        controls.append(Hotspot("dialog_cancel", (444, 523, 628, 573)))
+    x = 744 if dialog.confirm else 640
+    draw_pill_button(page, x, 548, dialog.confirm or "我知道了", width=184, height=50,
+                     font_size=18, state=_button_state("dialog_ok", hover, pressed))
+    controls.append(Hotspot("dialog_ok", (x - 92, 523, x + 92, 573)))
+    return Scene(page, tuple(controls))
+
+# ---------------------------------------------------------------------------
+# M3 collage editor
+
+ZOOM_TRACK = (710, 574, 1034, 610)
+
+
+def collage_layout(template: CollageTemplate) -> tuple[int, int, float]:
+    width, height = template.size
+    scale = min(508 / width, 502 / height)
+    return 378 - round(width * scale / 2), 455 - round(height * scale / 2), scale
+
+
+def _draw_collage_preview(
+    page: Image.Image, draft: CollageDraft, hover: str | None, pressed: str | None,
+) -> list[Hotspot]:
+    draw = ImageDraw.Draw(page)
+    draw.rounded_rectangle((105, 182, 651, 768), 24, fill=CARD_BG, outline=WHITE, width=2)
+    x, y, scale = collage_layout(draft.template)
+    image = draft.preview()
+    size = (round(image.width * scale), round(image.height * scale))
+    _soft_shadow(page, (x, y, x + size[0], y + size[1]), 8, blur=10, alpha=50)
+    page.paste(image.resize(size, Image.Resampling.LANCZOS), (x, y))
+    hotspots = []
+    for i, opening in enumerate(draft.template.openings):
+        left = x + round(opening.x * scale)
+        top = y + round(opening.y * scale)
+        right = x + round((opening.x + opening.width) * scale)
+        bottom = y + round((opening.y + opening.height) * scale)
+        box = (left, top, right, bottom)
+        key = f"collage_slot:{i}"
+        hotspots.append(Hotspot(key, box))
+        active = i == draft.selected
+        if draft.images[i] is None:
+            cx, cy = (left + right) // 2, (top + bottom) // 2
+            draw.rectangle(box, fill="#FFE4EB" if active or key == hover else "#FFF4F6")
+            draw.ellipse((cx - 17, cy - 25, cx + 17, cy + 9), fill=WHITE, outline=CARD_BORDER)
+            draw.line((cx - 8, cy - 8, cx + 8, cy - 8), fill=DEEP_ROSE, width=2)
+            draw.line((cx, cy - 16, cx, cy), fill=DEEP_ROSE, width=2)
+            draw.text((cx, cy + 25), f"第 {i + 1} 格", font=_font(FONT_SANS_B, 14), fill=INK, anchor="mm")
+        if active or key in (hover, pressed):
+            color = INK_DARK if key == pressed else DEEP_ROSE if active else CARD_HOVER
+            draw.rectangle(box, outline=color, width=3)
+            draw.rounded_rectangle((left, top, left + 30, top + 26), 5, fill=color)
+            draw.text((left + 15, top + 13), str(i + 1), font=_font(FONT_SANS_B, 14), fill=WHITE, anchor="mm")
+    n = len(draft.photos)
+    count = n - draft.photos.count(None)
+    draw.text((378, 737), f"{draft.template.name}   ·   已填 {count} / {n} 格",
+              font=_font(FONT_SANS_B, 16), fill=INK_DARK, anchor="mm")
+    return hotspots
+
+
+def _draw_collage_choices(
+    page: Image.Image, draft: CollageDraft, sources: Sequence[tuple[str, Path]],
+    hover: str | None, pressed: str | None,
+) -> list[Hotspot]:
+    draw = ImageDraw.Draw(page)
+    hotspots = []
+    for y, label in ((204, "选择模板"), (365, "选择照片")):
+        draw.text((686, y), label, font=_font(FONT_SANS_B, 20), fill=INK_DARK, anchor="lm")
+    for i, template in enumerate(COLLAGE_TEMPLATES):
+        key = f"template:{template.id}"
+        active = draft.template == template
+        x = 686 + i * 164
+        box = (x, 230, x + 150, 334)
+        hotspots.append(Hotspot(key, box))
+        draw.rounded_rectangle(box, 16, fill=BUTTON_DISABLED if pressed == key else CARD_BG,
+                               outline=DEEP_ROSE if active else CARD_HOVER if hover == key else WHITE, width=3)
+        thumb = _asset(str(template.path)).copy()
+        thumb.thumbnail((92, 58), Image.Resampling.LANCZOS)
+        draw.rectangle((x + 75 - thumb.width // 2, 240, x + 75 + thumb.width // 2, 298), fill=CARD_BORDER)
+        page.alpha_composite(thumb, (x + 75 - thumb.width // 2, 240))
+        draw.text((x + 75, 313), template.name, font=_font(FONT_SANS_B, 15), fill=INK_DARK, anchor="mm")
+        if active:
+            _draw_check_badge(draw, x + 130, 250, 11)
+    for i, (label, path) in enumerate(sources):
+        key = f"source:{i}"
+        x = 686 + i * 122
+        box = (x, 393, x + 112, 490)
+        hotspots.append(Hotspot(key, box))
+        selected = path == draft.paths[draft.selected]
+        draw.rounded_rectangle(box, 13, fill=WHITE, outline=DEEP_ROSE if selected else WHITE, width=3)
+        try:
+            thumb = _photo_thumb(*_recent_stat(path), (102, 62))
+            composite_rounded(page, thumb, (x + 5, 398), 10)
+        except (OSError, ValueError, Image.DecompressionBombError):
+            draw.text((x + 56, 429), "无法预览", font=_font(FONT_SANS, 13), fill=MUTED, anchor="mm")
+        draw.text((x + 56, 474), label, font=_font(FONT_SANS_B, 14), fill=INK_DARK, anchor="mm")
+        if key in (hover, pressed):
+            draw.rounded_rectangle(box, 13, outline=INK_DARK if key == pressed else CARD_HOVER, width=3)
+    if not sources:
+        draw.rounded_rectangle((686, 393, 1164, 490), 15, fill=CARD_BG)
+        draw.text((925, 441), "暂无最近照片，请从本地选择图片", font=_font(FONT_SANS, 17), fill=INK, anchor="mm")
+    return hotspots
+
+
+def build_collage_scene(
+    draft: CollageDraft, sources: Sequence[tuple[str, Path]], *,
+    hover: str | None = None, pressed: str | None = None, sound_enabled: bool = True,
+    busy: str | None = None, show_saved: bool = False,
+) -> Scene:
+    page = _frame_page_shell("Fun Collage").copy()
+    _draw_global_buttons(page, hover, sound_enabled)
+    if hover == "global_back":
+        _draw_back_hover(page)
+    hotspots = [_back_hotspot(), *_global_hotspots()]
+    draw = ImageDraw.Draw(page)
+    draw.text((640, 125), "趣 味 拼 贴", font=_font(FONT_SANS_B, 18), fill=DEEP_ROSE, anchor="mm")
+
+    def button(key: str, label: str, x: int, y: int, width: int, height: int,
+               enabled: bool = True, primary: bool = False) -> None:
+        state = _button_state(key, hover, pressed, enabled and not busy)
+        painter = draw_pill_button if primary else draw_secondary_button
+        painter(page, x, y, label, width=width, height=height, state=state, font_size=20 if primary else 16)
+        hotspots.append(Hotspot(key, (x - width // 2, y - height // 2, x + width // 2, y + height // 2), enabled))
+
+    if show_saved and draft.saved:
+        path, image = draft.saved
+        draw.rounded_rectangle((112, 183, 750, 767), 26, fill=CARD_BG, outline=WHITE, width=2)
+        page.paste(image, (431 - image.width // 2, 475 - image.height // 2))
+        _draw_check_badge(draw, 966, 270, 27)
+        draw.text((966, 334), "拼贴已保存", font=_font(FONT_SANS_B, 28), fill=DEEP_ROSE, anchor="mm")
+        draw.text((966, 383), path.name, font=_font(FONT_SANS, 15), fill=INK_DARK, anchor="mm")
+        draw.text((966, 412), "output / collages", font=_font(FONT_SANS, 15), fill=INK, anchor="mm")
+        label = "返回成品页" if draft.return_page == "result" else "返回拍照页"
+        button("collage_done", label, 966, 510, 288, 56, primary=True)
+        button("collage_edit", "继续编辑", 966, 582, 288, 50)
+        button("collage_folder", "打开成品文件夹", 966, 647, 288, 50)
+        return Scene(page, tuple(hotspots))
+
+    hotspots.extend(_draw_collage_preview(page, draft, hover, pressed))
+    hotspots.extend(_draw_collage_choices(page, draft, sources, hover, pressed))
+    button("collage_local", "选择本地图片", 1086, 365, 156, 40)
+    path = draft.paths[draft.selected]
+    filled = path is not None
+    label = next((name for name, p in sources if p == path), path.name if path else "未选择照片")
+    font = _font(FONT_SANS_B, 17)
+    text = _fit_text(draw, f"第 {draft.selected + 1} 格   ·   {label}", 370, font)
+    draw.text((686, 535), text, font=font, fill=INK_DARK, anchor="lm")
+    zoom = draft.view.zoom
+    draw.text((1164, 535), f"{zoom:.0%}", font=font, fill=DEEP_ROSE if filled else MUTED, anchor="rm")
+    left, top, right, bottom = ZOOM_TRACK
+    y = (top + bottom) // 2
+    knob = round(left + (right - left) * (zoom - MIN_ZOOM) / (MAX_ZOOM - MIN_ZOOM))
+    draw.line((left, y, right, y), fill=WHITE, width=7)
+    draw.line((left, y, knob, y), fill=SOFT_ROSE, width=7)
+    color = DEEP_ROSE if filled else BUTTON_DISABLED_TEXT
+    if filled and hover == "collage_zoom":
+        color = BUTTON_PRESSED
+    radius = 14 if pressed == "collage_zoom" else 11
+    draw.ellipse((knob - radius, y - radius, knob + radius, y + radius), fill=color, outline=WHITE, width=3)
+    hotspots.append(Hotspot("collage_zoom", (left - 12, top, right + 12, bottom), filled))
+    button("collage_reset", "重置", 1114, y, 100, 42, filled)
+    button("collage_delete", "删除本格", 799, 654, 226, 46, filled)
+    button("collage_clear", "清空拼贴", 1051, 654, 226, 46, any(draft.images))
+    missing = draft.photos.count(None)
+    label = "查看已保存的拼贴" if draft.saved else "保存拼贴"
+    if missing:
+        label = f"保存拼贴（还差 {missing} 张）"
+    button("collage_save", busy or label, 925, 734, 476, 58, not missing, primary=True)
+    hint = "点击左侧格子，再选照片填入或替换   ·   拖动照片取景，滚轮或滑杆缩放"
+    draw.text((640, 833), hint, font=_font(FONT_SANS_B, 16), fill=INK_DARK, anchor="mm")
+    if busy:
+        hotspots = [Hotspot(h.id, h.box, False) for h in hotspots]
+    return Scene(page, tuple(hotspots))

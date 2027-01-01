@@ -66,7 +66,7 @@ class M3WorkflowTests(unittest.TestCase):
             try:
                 yield app
             finally:
-                if app._worker_active and not app._closing:
+                if not app._closing:
                     app._on_window_close()
                 if app._worker_active:
                     self._pump_until(
@@ -114,6 +114,208 @@ class M3WorkflowTests(unittest.TestCase):
         app._activate_hotspot("select")
         app._activate_hotspot(f"style:{style_id}")
         app._activate_hotspot("enter")
+
+    def _open_result_collage(self, app: M3Application) -> None:
+        app._ensure_session("pals")
+        photo = self.directory / "拍摄.png"
+        Image.new("RGB", (240, 160), "salmon").save(photo)
+        app._assign_photo_to_slot_at(photo)
+        app._last_photo_path = photo
+        app._show_result()
+        with patch.object(app, "_open_collage_window") as old:
+            app._activate_hotspot("result_collage")
+            old.assert_not_called()
+        self.assertEqual(app._page, "collage")
+        self.assertIsNone(app._collage_window)
+        self.assertEqual(app._draft.paths, [app._last_framed_path, None, None, None])
+        self.assertEqual(app._draft.selected, 1)
+
+    def test_collage_edit_replace_delete_clear_and_cancel(self) -> None:
+        with self._create_app() as app:
+            self._open_result_collage(app)
+            draft = app._draft
+            click = app._activate_hotspot
+            click("collage_save")
+            self.assertIsNotNone(app._dialog)
+            self.assertFalse(list(self.collages_dir.glob("collage_*.png")))
+            click("dialog_ok")
+            click("source:1")
+            self.assertTrue(self._pump_until(app, lambda: not app._busy))
+            self.assertEqual(draft.paths[1], app._last_photo_path)
+            click("collage_slot:1")
+            click("source:0")
+            self.assertEqual(draft.paths[:2], [app._last_framed_path] * 2)
+            click("collage_delete")
+            self.assertIsNone(draft.paths[1])
+            self.assertIs(draft.photos[0], app._result_image)
+            click("collage_clear")
+            click("dialog_cancel")
+            self.assertIsNotNone(draft.images[0])
+            click("global_back")
+            app._on_key_press(SimpleNamespace(keysym="Escape"))
+            self.assertIs(app._draft, draft)
+            click("template:strip_4")
+            click("collage_clear")
+            click("dialog_ok")
+            self.assertFalse(any(draft.images))
+            self.assertEqual(draft.template.id, "strip_4")
+            self.assertTrue(app._last_framed_path.is_file())
+            click("global_back")
+            click("dialog_ok")
+            self.assertEqual(app._page, "result")
+            self.assertIsNone(app._draft)
+
+    def test_collage_async_save_failure_retry_and_no_duplicate_writes(self) -> None:
+        with self._create_app() as app:
+            self._open_result_collage(app)
+            click = app._activate_hotspot
+            click("template:duo_landscape")
+            click("source:0")
+            before = app._draft.photos
+            with patch.object(app._collage_store, "save", side_effect=OSError("磁盘已满")) as save:
+                click("collage_save")
+                click("collage_save")
+                click("global_back")
+                app._request_exit()
+                self.assertTrue(all(not h.enabled for h in app._hotspots))
+                self.assertTrue(self._pump_until(app, lambda: not app._busy))
+                save.assert_called_once()
+            self.assertIn("磁盘已满", app._dialog.message)
+            self.assertEqual(before, app._draft.photos)
+            click("dialog_ok")
+            click("collage_save")
+            self.assertTrue(self._pump_until(app, lambda: app._show_saved))
+            path, _ = app._draft.saved
+            self.assertEqual(path.parent, self.collages_dir)
+            with Image.open(path) as saved:
+                self.assertEqual(saved.size, (1389, 891))
+                self.assertEqual(saved.format, "PNG")
+            click("collage_edit")
+            click("collage_save")
+            self.assertTrue(app._show_saved)
+            self.assertEqual(list(self.collages_dir.glob("collage_*.png")), [path])
+            click("collage_done")
+            self.assertEqual(app._page, "result")
+            self.assertEqual(app._filled_count(), 1)
+            self.assertTrue(app._last_framed_path.is_file())
+
+    def test_collage_capture_entry_photo_selection_and_invalid_files(self) -> None:
+        with self._create_app() as app:
+            app._set_page("capture")
+            click = app._activate_hotspot
+            app._capture_pending = True
+            click("collage")
+            self.assertEqual(app._page, "capture")
+            app._capture_pending = False
+            click("collage")
+            self.assertFalse(any(app._draft.photos))
+            app._on_key_press(SimpleNamespace(keysym="Escape"))
+            self.assertEqual(app._page, "capture")
+            path = self.directory / "最近.png"
+            Image.new("RGB", (200, 100), "orange").save(path)
+            app._m3_recent_paths = [path]
+            click("collage")
+            self.assertTrue(self._pump_until(app, lambda: not app._busy))
+            self.assertEqual(app._draft.paths[0], path)
+            click("collage_slot:0")
+            before = app._draft.photos[0]
+            with patch("studio.m3_app.filedialog.askopenfilename", return_value=""):
+                click("collage_local")
+            self.assertIsNone(app._dialog)
+            broken = self.directory / "坏图.png"
+            broken.write_bytes(b"broken")
+            with patch("studio.m3_app.filedialog.askopenfilename", return_value=str(broken)):
+                click("collage_local")
+            self.assertTrue(self._pump_until(app, lambda: not app._busy))
+            self.assertIn("读取", app._dialog.title)
+            self.assertIs(app._draft.photos[0], before)
+            click("dialog_ok")
+            with patch("studio.m3_app.filedialog.askopenfilename", return_value=str(path)):
+                click("collage_local")
+            self.assertTrue(self._pump_until(app, lambda: not app._busy))
+            self.assertEqual(app._draft.photos[0].getpixel((0, 0)), (255, 165, 0))
+            with patch("studio.m1_app.M1Application._handle_gesture") as gesture:
+                app._handle_gesture("victory")
+                gesture.assert_not_called()
+            click("global_back")
+            click("dialog_ok")
+            self.assertEqual(app._page, "capture")
+
+    def test_collage_scaled_mouse_crop_template_memory_and_help(self) -> None:
+        with self._create_app(work_area=(0, 0, 1366, 728)) as app:
+            self._open_result_collage(app)
+
+            def point(x, y):
+                wx, wy = app._m3_design_point(x, y)
+                return SimpleNamespace(x=wx, y=wy, delta=120)
+
+            x, y, right, bottom = next(h.box for h in app._hotspots if h.id == "collage_slot:0")
+            start = point((x + right) // 2, (y + bottom) // 2)
+            app._on_mouse_wheel(start)
+            self.assertAlmostEqual(app._draft.view.zoom, 1.1)
+            app._on_mouse_press(point(710, 592))
+            app._on_mouse_move(point(1100, 592))
+            app._on_mouse_release(point(1100, 592))
+            self.assertEqual(app._draft.view.zoom, 4.0)
+            app._on_mouse_press(start)
+            app._on_mouse_release(point(right, bottom))
+            view = app._draft.view
+            self.assertGreater(view.pan_x, 0)
+            self.assertGreater(view.pan_y, 0)
+            app._activate_hotspot("template:strip_4")
+            self.assertEqual(app._draft.view.zoom, 1)
+            app._on_key_press(SimpleNamespace(keysym="F1"))
+            self.assertEqual(app._page, "guide")
+            app._activate_hotspot("guide_ack")
+            self.assertEqual(app._page, "collage")
+            app._activate_hotspot("template:quad_2x2")
+            self.assertEqual(app._draft.view, view)
+            app._activate_hotspot("collage_reset")
+            self.assertEqual(app._draft.view.zoom, 1)
+
+
+    def test_exit_dialog_blocks_shortcuts_and_allows_cancel_or_confirm(self) -> None:
+        with self._create_app() as app:
+            app._activate_hotspot("global_close")
+            self.assertEqual({h.id for h in app._hotspots}, {"dialog_ok", "dialog_cancel"})
+            app._activate_hotspot("home_start")
+            app._on_key_press(SimpleNamespace(keysym="Return"))
+            self.assertEqual(app._page, "home")
+            self.assertFalse(app._closing)
+            app._on_key_press(SimpleNamespace(keysym="Escape"))
+            self.assertIsNone(app._dialog)
+            app._request_exit()
+            app._activate_hotspot("dialog_ok")
+            self.assertTrue(app._closing)
+
+    def test_camera_error_hides_live_layer_and_restores_retry(self) -> None:
+        with self._create_app() as app:
+            app._set_page("capture")
+            app._handle_worker_error({"message": "摄像头不可用"})
+            app._on_key_press(SimpleNamespace(keysym="F1"))
+            self.assertEqual(app._page, "capture")
+            self.assertIn("摄像头", app._dialog.message)
+            self.assertEqual(app._canvas.itemcget(app._preview_item, "state"), "hidden")
+            app._activate_hotspot("dialog_ok")
+            self.assertEqual(app._worker_state, "error")
+            self.assertTrue(any(h.enabled and h.id == "capture_primary" for h in app._hotspots))
+
+    def test_failed_frame_save_stays_in_capture_for_retry(self) -> None:
+        with self._create_app() as app:
+            app._ensure_session("pals")
+            app._set_page("capture")
+            path = self.directory / "source.png"
+            Image.new("RGB", (160, 180), "pink").save(path)
+            self.assertTrue(app._assign_photo_to_slot_at(path))
+            with patch.object(app._framed_store, "save", side_effect=OSError("磁盘已满")):
+                app._on_capture_primary()
+            self.assertEqual(app._page, "capture")
+            self.assertIsNone(app._last_framed_path)
+            self.assertIn("Continue", app._dialog.message)
+            app._activate_hotspot("dialog_ok")
+            app._on_capture_primary()
+            self.assertEqual(app._page, "result")
+            self.assertTrue(app._last_framed_path.is_file())
 
     def test_m3_entry_metadata_and_launcher_are_separate_from_m2(self) -> None:
         import app_m3
