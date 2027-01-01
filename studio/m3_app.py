@@ -355,8 +355,8 @@ class M3Application(M1Application):
         self._placeholder_text = WAITING_PLACEHOLDER
         if self._m3_live_array is None:
             self._m3_placeholder_text = WAITING_PLACEHOLDER
-        self._refresh_preview_only()
-        self._schedule_m3_refresh()
+        # Publish the enabled shutter and the ready preview in one render.
+        self._render_page()
 
     def _handle_worker_error(self, event: dict[str, Any]) -> None:
         super()._handle_worker_error(event)

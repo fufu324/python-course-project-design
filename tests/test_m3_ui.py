@@ -351,6 +351,24 @@ class M3SlotSelectionSceneTests(unittest.TestCase):
                     self.assertGreater(box[2] - box[0], 20)
                     self.assertGreater(box[3] - box[1], 20)
 
+    def test_highlights_follow_centered_photo_hit_boxes(self) -> None:
+        from unittest.mock import patch
+
+        live = np.full((90, 160, 3), 120, dtype=np.uint8)
+        x, y = m3_ui.PREVIEW_BOX[:2]
+        for style in FRAME_STYLES:
+            boxes = m3_ui.capture_slot_boxes(style.id)
+            for index, (l, t, r, b) in enumerate(boxes):
+                with self.subTest(style=style.id, slot=index):
+                    armed = index % 2 == 0
+                    with patch.object(m3_ui, "_draw_slot_highlight") as highlight:
+                        m3_ui.build_preview_image(
+                            style_id=style.id, live_image=live, slot_images=[live] * len(boxes),
+                            countdown_remaining=None, burst_active=False, burst_count=0,
+                            complete=True, selected_slot=index, replacement_slot=index if armed else None,
+                        )
+                    self.assertEqual(highlight.call_args.args[1], (l-x, t-y, r-x, b-y))
+
     def test_preview_highlight_distinguishes_selected_and_armed_slots(self) -> None:
         live = np.full((90, 160, 3), (90, 140, 180), dtype=np.uint8)
         other = np.full((90, 160, 3), (190, 110, 130), dtype=np.uint8)

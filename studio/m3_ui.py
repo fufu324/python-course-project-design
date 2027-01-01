@@ -1331,7 +1331,7 @@ def _draw_capture_info_and_primary(
 
         if countdown_remaining is None and not burst_active:
             draw.text((1020, 661), "拍摄进度", font=_sfont(FONT_SANS, 11), fill=MUTED, anchor="ra")
-            progress = f"{total} / {total} 已完成" if complete else f"下一张 {min(filled + 1, total)} / {total}"
+            progress = f"{total} / {total} 已完成" if complete else f"已保存 {filled} / {total}"
             draw.text((1020, 680), progress, font=_sfont(FONT_SANS_B, 17), fill=INK_DARK, anchor="ra")
     page.alpha_composite(layer)
 
@@ -1618,15 +1618,24 @@ def build_preview_image(
         if not (frame_w >= box_w - 1 and frame_h >= box_h - 1):
             body = Image.blend(backdrop, Image.new("RGB", (box_w, box_h), (255, 236, 242)), 0.30)
 
-        live_ready = _fast_cover(live_image, (frame_w, frame_h))
-        photos: list[Image.Image] = []
-        for index in range(len(slot_images)):
-            slot = slot_images[index]
-            photos.append(slot if slot is not None else live_ready)
-        for opening_box, photo in zip(opening_boxes, photos):
+        # Only the next empty opening (or the retake target) is live.
+        active = replacement_slot
+        if active is None:
+            active = next((i for i, slot in enumerate(slot_images) if slot is None), None)
+        for index, (opening_box, slot) in enumerate(zip(opening_boxes, slot_images)):
             left, top, right, bottom = opening_box
-            tile = _fast_cover(photo, (right - left, bottom - top))
-            body.paste(tile, (offset[0] + left, offset[1] + top))
+            size = (right - left, bottom - top)
+            if index == active:
+                tile = _fast_cover(live_image, size)
+            elif slot is not None:
+                tile = _fast_cover(slot, size)
+            else:
+                tile = Image.new("RGB", size, (255, 239, 243))
+                ImageDraw.Draw(tile).text(
+                    (size[0] // 2, size[1] // 2), str(index + 1),
+                    font=_sfont(FONT_SANS_B, 18), fill=MUTED, anchor="mm",
+                )
+            body.paste(tile, (left, top))
         frame_overlay = _preview_frame_overlay(style_id, (frame_w, frame_h))
         body.paste(frame_overlay, offset, frame_overlay)
         canvas = body.convert("RGBA")
@@ -1659,19 +1668,17 @@ def build_preview_image(
         if replace_index is not None:
             _draw_slot_highlight(draw, opening_boxes[replace_index], label="待替换", armed=True)
             _status_badge(draw, box_w - 58, 90, f"待替换 · 第 {replace_index + 1} 张", ok=False)
-            if not complete:
-                _live_badge(draw, 432, 92)
         elif selected_index is not None:
             _draw_slot_highlight(draw, opening_boxes[selected_index], label="已选中", armed=False)
             _status_badge(draw, box_w - 58, 90, f"已选中 · 第 {selected_index + 1} 张", ok=False)
-            if not complete:
-                _live_badge(draw, 432, 92)
         elif complete:
             _status_badge(draw, box_w - 58, 91, f"{slot_total} / {slot_total} 已完成", ok=True)
         else:
-            _live_badge(draw, 432, 92)
             if burst_active:
                 _status_badge(draw, box_w - 58, 90, f"连拍中 · {max(1, burst_count)} 张", ok=False)
+        if active is not None and replacement_slot is None and active < len(opening_boxes):
+            left, top, right, bottom = opening_boxes[active]
+            _live_badge(draw, (left + right) // 2 - 34, top + 6)
         if countdown_remaining is not None:
             draw.rectangle((0, 0, box_w, box_h), fill=(79, 28, 45, 86))
             cx, cy = box_w // 2, box_h // 2 - 8
@@ -1816,19 +1823,23 @@ def _preview_layout(
     frame_h = max(1, int(round(content_h * scale)))
     offset = ((box_w - frame_w) // 2, (box_h - frame_h) // 2)
     openings = _preview_openings(style_id, (frame_w, frame_h))
-    return (frame_w, frame_h), offset, openings
+    # Use preview coordinates for pixels, highlights and mouse hit boxes alike.
+    dx, dy = offset
+    return (frame_w, frame_h), offset, tuple(
+        (l + dx, t + dy, r + dx, b + dy) for l, t, r, b in openings
+    )
 
 
 def capture_slot_boxes(style_id: str) -> tuple[tuple[int, int, int, int], ...]:
     """Return slot hit rectangles in capture-page canvas coordinates."""
-    _frame_size, offset, openings = _preview_layout(style_id)
+    _frame_size, _, openings = _preview_layout(style_id)
     left, top = PREVIEW_BOX[:2]
     return tuple(
         (
-            left + offset[0] + box[0],
-            top + offset[1] + box[1],
-            left + offset[0] + box[2],
-            top + offset[1] + box[3],
+            left + box[0],
+            top + box[1],
+            left + box[2],
+            top + box[3],
         )
         for box in openings
     )

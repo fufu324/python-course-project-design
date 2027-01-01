@@ -507,6 +507,28 @@ class M3WorkflowTests(unittest.TestCase):
             self.assertIsNone(app._m3_live_array)
             self.assertIsNone(app._last_preview_frame)
 
+    def test_one_file_per_shutter_click_for_each_frame_count(self) -> None:
+        with self._create_app() as app, patch.object(app._shutter_sound, "play"):
+            for style, count in (("tape", 2), ("post", 1), ("sky", 3), ("film", 4), ("happy", 8)):
+                with self.subTest(style=style):
+                    app._selected_style_id = style
+                    app._enter_capture()
+                    self.assertTrue(self._pump_until(app, lambda: app._worker_state == "running"))
+                    before = set(self.photos_dir.glob("photo_*.png"))
+                    self.assertEqual(app._filled_count(), 0)
+                    for i in range(count):
+                        x, y = app._m3_design_point(640, 685)
+                        event = SimpleNamespace(x=x, y=y)
+                        app._on_mouse_press(event)
+                        app._on_mouse_release(event)
+                        self.assertTrue(self._pump_until(app, lambda: not app._capture_pending))
+                        self.assertEqual(app._filled_count(), i + 1)
+                        files = set(self.photos_dir.glob("photo_*.png")) - before
+                        self.assertEqual(len(files), i + 1)
+                        self.assertEqual(files, set(app._capture_slots[:i + 1]))
+                        self.assertEqual(app._last_framed_path is not None, i + 1 == count)
+                    self.assertTrue(app._last_framed_path.is_file())
+
     def test_capture_two_slots_saves_framed_photo_and_retake_resets_session(self) -> None:
         with self._create_app() as app:
             self._navigate_to_capture(app, "cherry")
