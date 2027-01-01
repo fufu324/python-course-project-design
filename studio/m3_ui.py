@@ -63,7 +63,8 @@ PREVIEW_BOX = (260, 110, 1020, 642)
 PREVIEW_SIZE = (760, 532)
 GLOBAL_BUTTONS = (("help", 1082), ("sound", 1134), ("close", 1186))
 GLOBAL_BUTTON_CY = 70
-BACK_CENTER = (78, 70)
+# Center of back_button.png on the design canvas.
+BACK_CENTER = (86, 69)
 
 TYPE_VIEW = (96, 252, 1182, 590)
 TYPE_CARD_X = 100
@@ -280,7 +281,12 @@ def _apply_right_fade(
 def _draw_back_hover(page: Image.Image) -> None:
     layer = Image.new("RGBA", page.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(layer)
-    draw.ellipse((34, 26, 122, 114), outline=(255, 255, 255, 245), width=4)
+    cx, cy = BACK_CENTER
+    radius = 43
+    draw.ellipse(
+        (cx - radius, cy - radius, cx + radius, cy + radius),
+        outline=(255, 255, 255, 245), width=4,
+    )
     page.alpha_composite(layer)
 
 
