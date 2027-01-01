@@ -35,6 +35,7 @@ class _CaptureSession(M3Application):
         self._burst_active = self._burst_stopping = False
         self._countdown_remaining = self._countdown_job = None
         self._capture_hold_source = self._canvas = None
+        self._show_action_error = Mock()
         self._set_hint = Mock()
         self._set_status = Mock()
         self._session_style_id = None
@@ -140,6 +141,7 @@ class M3OutputTests(unittest.TestCase):
             self.assertEqual(app._page, "capture")
             app._on_capture_primary()
             self.assertEqual(save.call_count, 2)
+            self.assertEqual(app._show_action_error.call_count, 2)
             self.assertEqual(app._page, "capture")
             self.assertIsNone(app._last_framed_path)
             self.assertIsNone(app._result_image)

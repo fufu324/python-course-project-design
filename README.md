@@ -39,7 +39,7 @@ M0 入口 `app_m0.py` / `run_m0.bat` 保留不动；当前 M3 从 `app_m3.py` / 
 - 相框成品：槽位全部填满后自动按当前相框重新合成并保存为 `output/collages/framed_*.png`。单张重拍完成或整组重拍后再次拍满时都会生成新的成品文件，不复用旧文件。
 - 成品页：显示相框名称、成品文件名和预览，支持进入趣味拼贴、打开成品文件夹、单张重拍、整组重拍和返回首页。单张重拍会保留全部已拍槽位并回到拍照页；整组重拍会清空全部槽位和旧成品。
 - 窗口自适应：M3 设计坐标为 `1280×902`，启动时根据系统可用桌面区域等比计算窗口大小并居中，画布、底图、预览图、鼠标命中区域和照片查看器同步缩放。
-- 已知边界：M3 成品页的“进入趣味拼贴”当前仍打开 M2/M1 的旧拼贴编辑器；M3 风格拼贴页和统一弹窗属于后续工作。
+- [M3 趣味拼贴与弹窗图解](docs/m3-collage/README.md) · 拍照页或成品页均可进入。选模板并填满空格，拖动或缩放调整取景，保存后可继续编辑或返回。清空前会请求确认，保存失败可重试。
 
 ## 环境准备
 
@@ -92,7 +92,7 @@ py -3.12 -m venv .venv
 ## 输出与数据
 
 - `output/photos/`：M2/M3 拍摄的合成 PNG 照片；优先按摄像头返回分辨率输出，非 16:9 画面中心裁剪为 16:9，最低不低于 960×540。
-- `output/collages/`：M3 相框成品保存为 `framed_*.png`；旧拼贴编辑器保存的 PNG 成品按 3 倍超采样输出（1686×2514、843×2514 或 1389×891），文件名带时间戳且不会覆盖已有文件。
+- `output/collages/`：M3 相框成品保存为 `framed_*.png`；M3 和旧拼贴编辑器保存的 PNG 成品按 3 倍超采样输出（1686×2514、843×2514 或 1389×891），文件名带时间戳且不会覆盖已有文件。
 - `data/settings.json`：自动保存的用户配置，包含 `background_mode`、`background_id`、`glasses_enabled`、`accessory_id`（当前主素材）、`extra_accessory_ids`（跨类别额外素材，按类别去重）、`disabled_accessory_categories`（单独关闭的 AR 类别，关闭后保留素材选择）、`glasses_mode`、`countdown_seconds`、`gesture_enabled` 和 `ui_scale`。旧版配置缺少 `extra_accessory_ids` 或 `disabled_accessory_categories` 时自动按默认全开兼容读取。
 - `output/m2_report.json`：M2 使用报告，保留实时性能字段并附加拍照、倒计时、手势、设置与素材使用统计；`current_settings.accessory_ids` 记录当前选中的素材组合，`active_accessory_ids` 记录实际显示的部件，`disabled_accessory_categories` 记录被单独关闭的类别，`accessories_used` 累计本次启用过的组合内全部素材。
 - `output/m0_report.json`、`output/m0_preview.png`：仅由 M0 入口生成，保留用于技术验证。

@@ -396,6 +396,16 @@ class CollageSlotRenderTests(unittest.TestCase):
 
 
 class CollageStoreTests(unittest.TestCase):
+    def test_encoder_failure_removes_incomplete_file(self) -> None:
+        directory = make_test_directory()
+        try:
+            with patch.object(Image.Image, "save", side_effect=OSError("磁盘已满")):
+                with self.assertRaises(CollageSaveError):
+                    CollageStore(directory).save(Image.new("RGB", (32, 32)))
+            self.assertEqual(list(directory.iterdir()), [])
+        finally:
+            remove_test_directory(directory)
+
     def test_store_saves_unique_pngs_and_lists_only_collages(self) -> None:
         directory = make_test_directory()
         try:
